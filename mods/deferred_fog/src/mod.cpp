@@ -110,7 +110,7 @@ DEFINE_HOOK(dComIfGd_drawXluListBG, XluListBGDraw);
 // The released UI is three toggles: Enabled, Skip Unfogged Geometry and Enable Exceptions. The
 // diagnostics (the Status line, the debug views and the diagnostic log lines, with the window
 // that holds them) stay in the code but are not registered or shown; true brings them back.
-constexpr bool kShowDiagnostics = false;
+constexpr bool kShowDiagnostics = true;
 
 ConfigVarHandle g_cvarEnabled = 0;        // fogEnabled, default on
 ConfigVarHandle g_cvarSkipUnfogged = 0;   // fogSkipUnfogged, default on
