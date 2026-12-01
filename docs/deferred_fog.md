@@ -6,7 +6,7 @@ ambient occlusion darken the surfaces *under* the fog instead of darkening the f
 | | |
 | :-- | :-- |
 | Mod id | `dev.automata.deferred_fog` (`mods/deferred_fog/`) |
-| Version | `2.0.0` (see `mods/deferred_fog/mod.json`) |
+| Version | `3.0.0-a`, a test build of the measured-fog replay (see `mods/deferred_fog/mod.json`); the last release is 2.0.0 |
 | Kind | **Game-linked**: includes game headers, calls game functions and hooks eleven of them. It must be built against the game build it runs on |
 | Game build | Dusklight `v2.0.0` |
 
@@ -23,7 +23,7 @@ No other mod depends on it and it depends on none: the ordering comes from the f
 
 | File | Contents |
 | :-- | :-- |
-| `src/mod.cpp` | Everything host-side: hooks, fog capture and suppression, the configuration table, the configuration-ID replay, the fog pass, options, UI, the exported service |
+| `src/mod.cpp` | Everything host-side: hooks, fog capture and suppression, the configuration table, the measuring replay, the fog pass, options, UI, the exported service |
 | `src/fog_math.h` | `compute_fog_coefficients`: a fog configuration → the `a, b, c` coefficients exactly as the renderer decodes them |
 | `res/fog.wgsl` | The fullscreen fog pass: `fs_main` (one configuration), `fs_mixed` (per-pixel configuration) and the debug views |
 | `include/deferred_fog_service.h` | The exported `dev.automata.deferred_fog` service |
@@ -42,7 +42,7 @@ The mod's pane in the Mods menu has three toggles:
 | Config key | UI label | Default | Meaning |
 | :-- | :-- | :-- | :-- |
 | `fogEnabled` | Enabled | on | Off: the game draws its own fog |
-| `fogSkipUnfogged` | Skip Unfogged Geometry | on | Leave unfogged the pixels of materials the game draws with fog switched off, as the game does. Runs the configuration-ID replay in every frame with a markable fog-off draw. See [Skip Unfogged](#skip-unfogged) |
+| `fogSkipUnfogged` | Skip Unfogged Geometry | on | Leave unfogged the pixels of materials the game draws with fog switched off, as the game does. See [Skip Unfogged](#skip-unfogged) |
 | `fogExceptions` | Enable Exceptions | on | Keep the mod's exceptions, where it leaves the fog to the game. Today that is Wolf Senses; see [Wolf Senses](#wolf-senses). Off is for examination only |
 
 Config keys are stored as `mod.dev.automata.deferred_fog.<key>` in the game's `config.json`. The
@@ -67,12 +67,12 @@ Deferring fog (N draws, K configs[, M merged][, replay failed]; H see-through he
 | Field | Meaning |
 | :-- | :-- |
 | `N draws` | Draws whose fog was captured and switched off this frame (each J3D shape, map-unit material and direct fog-setter call counts once) |
-| `K configs` | Distinct fog configurations this frame. More than 1 runs the configuration-ID replay (so does Skip Unfogged with any markable fog-off draw) |
+| `K configs` | Distinct fog configurations this frame |
 | `M merged` | Draws whose configuration did not fit in the 8-entry table; they use configuration 0 |
-| `replay failed` | The replay could not run; the frame used configuration 0 everywhere |
+| `replay failed` | The replay could not run; the frame used configuration 0 everywhere, computed from depth |
 | `H see-through held back` | J3D material draws held back as see-through layers and drawn after the fog pass (see [See-through layers](#see-through-layers)). `+O in place`: layers drawn in place because the list of 512 was full |
 | `A shared-DL` | Of the N draws, map-unit (`dBgp_c`) material draws |
-| `B fog-off (P markable, T by alpha / Z no-Z / U unmarkable)` | Draws whose material has fog switched off. `P` of them write their own depth and Skip Unfogged can mark them, `T` of those through their own alpha (they are alpha-tested). `Z` write no depth. `U` write depth but cannot be marked (no alpha test of their own, or all 16 TEV stages in use). `P + Z + U = B` |
+| `B fog-off (P markable, T by alpha / Z no-Z / U unmarkable)` | Draws whose material has fog switched off. `P` of them write their own depth and Skip Unfogged can mark them, `T` of those through their own alpha (they are alpha-tested). `Z` write no depth. `U` write depth but cannot be measured (their TEV stages cannot be read, none or all 16, and their alpha test does not pass everything), so they are fogged from depth. `P + Z + U = B` |
 | `C additive / D no-Z` | Draws with an additive or subtractive blend (see [Limitations](#limitations)); of those, how many write no depth |
 
 The counts cover the draws that pass through the capture hooks: J3D shapes, map units and the fog
@@ -99,13 +99,12 @@ wrote, such as the clouds' (see [The sky](#the-sky)).
 | `fogDebug` | View | Shows |
 | :-- | :-- | :-- |
 | 1 | Fog Factor | The fog amount per pixel (white = full fog) |
-| 2 | Config IDs | One gray level per fog configuration (white = the last), on frames that run the configuration-ID replay; otherwise Fog Factor. A frame that runs the replay only for Skip Unfogged has one configuration and shows white |
-| 3 | Replay Coverage | What the configuration-ID replay recorded per pixel, and why. Green: the draw's own fog configuration. Orange: the same, on a see-through (blended) surface that writes depth, so the pixel's fog also lands on what shows through it. Yellow: its configuration did not fit in the table and uses configuration 0 (`merged`). Cyan: a fog-off draw that writes depth but is not marked (Skip Unfogged off, or `unmarkable`), stamped as configuration 0. Magenta: a draw with no fog block, stamped as configuration 0. Blue: nothing the replay draws (grass, flowers, particles and other directly drawn geometry), which takes the fallback configuration. Runs the replay every frame while selected |
+| 2 | Config IDs | One gray level per fog configuration (white = the last) |
+| 3 | Replay Coverage | What the replay recorded per pixel. Green: the fog amount was measured. Cyan: fog computed from depth with the draw's configuration (fog-off with Skip Unfogged off, a material whose stages cannot be read, or one with no fog block before any fog was set). Blue: nothing the replay draws (grass, flowers and other directly drawn geometry), fogged from depth with the fallback configuration |
 
 Held-back see-through layers draw after the fog pass, so they appear over every debug view in their
-normal colours, as translucent geometry does. In every view, **red** pixels are ones Skip Unfogged
-leaves unfogged. If a debug view shows the normal scene, the fog pass did not draw this frame; an
-all-black view means it drew and computed no fog.
+normal colours, as translucent geometry does. If a debug view shows the normal scene, the fog pass
+did not draw this frame; an all-black view means it drew and computed no fog.
 
 ### Log messages
 
@@ -120,8 +119,8 @@ Always:
 With Log Diagnostics on (`kShowDiagnostics` builds only, `diagnostic_logging`):
 
 - `Wolf Senses: the game's own fog is used` and `Wolf Senses over: deferring fog`.
-- `per-pixel replay on: K fog configurations, P markable fog-off draws in view` and
-  `per-pixel replay off` when the replay starts or stops running (`P` is 0 with Skip Unfogged off).
+- `per-pixel replay on: ...` and `per-pixel replay off` when frames start or stop deferring fog
+  (the replay runs in every such frame).
 - The configuration table when it changes.
 
 ## How it works
@@ -137,7 +136,7 @@ each step.
 | 2328 | Sky lists | Untouched; the sky keeps the game's fog |
 | 2334 | `GFX_STAGE_SCENE_BEGIN` | `on_scene_begin` snapshots the depth the sky lists left and opens the capture scope |
 | 2344–2390 | Opaque world lists, `Pri0_B` particles, the game's shadows | Each draw's fog is captured and switched off; see-through J3D layers are held back |
-| 2395 | `GFX_STAGE_SCENE_AFTER_OPAQUE` | VBAO and SMAA composite. `on_scene_after_opaque` closes the scope, arms the fog pass and runs the replay if needed |
+| 2395 | `GFX_STAGE_SCENE_AFTER_OPAQUE` | VBAO and SMAA composite. `on_scene_after_opaque` closes the scope, arms the fog pass and runs the replay |
 | 2405 | `dComIfGd_drawXluListBG`: the translucent lists begin | **`on_xlu_list_bg_pre` pushes the fog pass, then draws the held-back layers** |
 | 2405–2432 | Translucent lists and their particles | Drawn over the fogged image with the game's own fog |
 | 2452 | Motion blur (when active): blends the last framebuffer copy over the frame | |
@@ -244,85 +243,92 @@ still equals that snapshot: nothing drawn after the sky replaced it. Both snapsh
 same buffer made the same way, so an untouched pixel compares exactly equal. If the snapshot fails,
 the scope stays closed and the game draws its own fog that frame.
 
-### One configuration
+### The replay: measuring the fog with aurora's own shaders
 
-If the frame used one configuration, `push_fog_quad` snapshots the depth buffer and draws one
-fullscreen pass (`fs_main`). It computes the fog factor from each pixel's depth and blends the fog
-colour over the scene, `mix(scene, fog colour, f)`, exactly as the game's shaders do per draw.
+Every frame that defers fog, `on_scene_after_opaque` re-draws the opaque lists into an offscreen
+pass (`create_pass`) with the game's camera, and keeps the colour as the replay buffer. In it each
+draw keeps the fog the game gives it, and a small stamp replaces only its colour:
 
-### Several configurations: the configuration-ID replay
+| Kind | Colour the stamp sets | What lands in the buffer | The fog pass uses |
+| :-- | :-- | :-- | :-- |
+| measured | draw colour (0, 80, slot), fog colour (1, 80, slot), fog left on | red = the fog amount aurora computed there, green 80, blue the slot | that amount, with the slot's fog colour |
+| flat | (0, 176, slot), fog off | red 0, green 176, blue the slot | the fog amount from depth with the slot's configuration |
+| nothing | keeps the destination | what is behind | as behind |
 
-Most outdoor frames use several configurations. Rooms lag the stage's palette blend, and water
-materials carry black or white fog by polygon code (`docs/japanese-naming.md` §4.5). In such a frame
-`on_scene_after_opaque` re-draws the opaque lists into an offscreen pass (`create_pass`) with the
-game's camera, forcing every shape to a flat colour that encodes its configuration: red =
-`(index + 1) × 24`, green and blue 0. The fog pass (`fs_mixed`) reads that buffer to pick each
-pixel's configuration.
+Aurora's shader mixes the draw colour towards the fog colour by the fog amount. Green and blue are
+the same in both, so they come out unchanged, and red comes out as the fog amount itself: the
+game's own fog for that fragment, at its own depth, with its own fog type, coefficients and range
+adjustment, rounded to 1/255. A slot is written as `(slot + 1) × 24` in blue (24..192) and read
+within ±4; a marker in green within ±3.
+
+Which stamp a draw gets (`replay_stamp_material`):
+
+- **Live fog** (the material's own fog block): measured, with its configuration's slot (slot 0 if
+  it did not fit in the table).
+- **No fog block**: the draw inherits the fog the GPU carries, as in the game, and is measured with
+  it. The replay lets the game's `GXSetFog` calls through and notes which slot each one is
+  (`g_replayFogSlot`). Until the replay has set a fog, the inherited one is the frame's (switched
+  off), so such a draw is stamped flat with slot 0.
+- **Fog switched off**: with Skip Unfogged on, measured, which records no fog at all; with it off,
+  flat with slot 0, so it is fogged like everything else. One that writes no depth writes nothing.
+- **The barrier**: nothing (below).
+
+A measured stamp goes through the material's own TEV stages and alpha test
+(`stamp_measured_through_alpha`, planned by `plan_alpha_mark`): its display list has already set
+its textures, stages, alpha test, Z mode and fog, and the stamp appends one stage that outputs the
+stamp colour with the alpha the material's last stage wrote. So only the pixels the material keeps
+are stamped, and the cut-outs of foliage, fences and grates show the fog of what is behind them. A
+material whose stages cannot be read (none, or all 16 in use) gets the one-stage stamp over its
+whole primitive (`stamp_full`): measured if its alpha test passes everything, otherwise flat.
 
 - The replay draws the six opaque lists (BG, DarkBG, Middle, main, Dark, Packet), not the `Pri0_B`
   particles, the game's shadows or the held-back see-through layers.
 - Draws the replay cannot recolour (grass, flowers and other self-drawing packets) render their lit
-  colours. A pixel with green or blue above 0.03, or a red value outside a valid slot, takes the
-  **fallback configuration**: the one the grass and flower packets drew with this frame, or
-  configuration 0 if there were none.
-- Red 216 (C++ `kNoFogSlot` = 8) means "leave this pixel unfogged", written by Skip Unfogged
-  (below).
-- Blue carries why the draw got its slot (`StampReason`, as `reason/255`), read only by the
-  Replay Coverage debug view. It stays below the 0.03 that marks a pixel unstamped.
+  colours. A pixel whose green is neither marker, or whose blue is not a valid slot, takes the
+  **fallback configuration**, computed from depth: the one the grass and flower packets drew with
+  this frame, or configuration 0 if there were none.
+- The replay sets the game's own logical viewport and overrides only the render viewport and
+  scissor to the whole offscreen target (`GXSetViewportRender`, `GXSetScissorRender`). Aurora
+  places the range-adjustment centre by the logical viewport and builds its per-column table over
+  the render viewport, so the measured range adjustment is the frame's.
 - Each stamp is a small display list (`StampList`), written the way J3D materials program the GPU,
   sent after the material's display list has loaded it. It never goes through the GX API: aurora's
   API keeps its own copy of the registers that pack several settings and rebuilds a whole register
   from that copy when one setting changes, and display lists do not update the copy
   (`docs/mod-api-notes.md`). The stamp sets every field of the packed registers it touches: all of
   `genMode` (`put_gen_mode`: counts, and the material's own cull mode, so the replay draws the same
-  faces as the frame) and both stages of a TEV-order pair.
+  faces as the frame) and both stages of a TEV-order pair. The fog colour goes in register 0xF2;
+  the fog parameters are left as the material or the game set them.
 - **The replay leaves no trace.** After a stamped draw, the post-hooks on `J3DMatPacket::draw` and
   `dBgp_c::modelMaterial_c::drawSimple` re-issue the draw's own display lists
-  (`restore_packet_state`; the material's shared display list for a map unit) and switch its fog off
-  as the capture did, so each draw ends with the GPU as the same draw left it in the frame. The
-  replay draws the frame's own lists in the frame's order, so it ends with the state the opaque
-  world ended with, and nothing is reset afterwards: `J3DSys::reinitGX` would leave J3D defaults (a
-  null texture in every texture slot, alpha writes off, black ambient colours) under everything the
-  game draws later in the frame.
+  (`restore_packet_state`; the material's shared display list for a map unit), so each draw ends
+  with the GPU as the same draw left it in the frame. The replay draws the frame's own lists in the
+  frame's order, so it ends with the state the opaque world ended with, except the fog, which the
+  frame had switched off: one `GXSetFog(GX_FOG_NONE, ...)` at the end puts that back. Nothing else
+  is reset: `J3DSys::reinitGX` would leave J3D defaults (a null texture in every texture slot, alpha
+  writes off, black ambient colours) under everything the game draws later in the frame.
 - **The viewport is restored after the offscreen pass has ended.** Aurora maps a logical viewport to
   render pixels by the ratio of the current target to the logical framebuffer
   (`map_logical_viewport`), and inside an offscreen pass it takes the target itself as the logical
   size (`logical_fb_size`), so the ratio is 1. GX calls are queued and applied when the next pass
   operation drains them, so a `GXSetViewport` issued before `resolve_pass` is applied while the
   replay's pass is still current. That leaves aurora's render viewport at the logical width, a
-  fraction of the screen's, and every later draw with range-adjusted fog (the game enables it) then
-  takes its per-column fog factors from a table built for that width (`build_fog_range_lut`): every
-  column right of it is fogged several times over. Before 2.0 the replay did exactly that, so
-  translucent effects drawn after it, such as the fake light shafts, were lost to fog on most of the
-  screen.
-- Some draws write nothing (`stamp_nothing`), so their pixels keep the ID of the surface whose depth
-  the fog pass uses there: the barrier (below) and fog-off draws that write no depth. They use a
-  blend that keeps the destination.
-- If the replay cannot run, the frame uses configuration 0 everywhere. The game's fog is already off
-  for that frame, so this is the closest available result. The Status line shows `replay failed`.
+  fraction of the screen's, and every later draw with range-adjusted fog then takes its per-column
+  fog factors from a table built for that width (`build_fog_range_lut`): every column right of it is
+  fogged several times over. Before 2.0 the replay did exactly that, so translucent effects drawn
+  after it, such as the fake light shafts, were lost to fog on most of the screen.
+- If the replay cannot run, `push_fog_quad` falls back to one fullscreen pass (`fs_main`) that
+  computes every pixel's fog from depth with configuration 0. The game's fog is already off for
+  that frame, so this is the closest available result. The Status line shows `replay failed`.
 
 ### Skip Unfogged
 
 A material's fog block can have type 0 (`GX_FOG_NONE`): the game then draws it with no fog at any
-distance, while the fog pass would fog it like everything else. With Skip Unfogged on (the default),
-the replay writes the no-fog mark (red 216) for such a material instead of a configuration, and the
-fog pass leaves the marked pixels alone. A frame with a markable fog-off draw runs the replay even
-with one configuration.
-
-- Only a material that writes its own depth is marked. A J3D material that writes none, or blends,
-  is a see-through layer and is held back (above), so it keeps its own fog-off look over the fogged
-  surface behind it. A map-unit material that writes no depth writes nothing in the replay, so the
-  surface behind it decides the fog.
-- A material without an alpha test is marked with the replay's usual flat stamp.
-- An alpha-tested material is marked through its own alpha, so only the pixels its alpha test keeps
-  are marked and the replay's depth matches the frame's (`stamp_no_fog_through_alpha`). Its display
-  list has already set its textures, TEV stages, alpha test and Z mode; the replay keeps all of them
-  and appends one TEV stage. That stage outputs the mark colour from colour channel 0 (switched to
-  its material-colour register) and copies the alpha the material's last stage wrote, from that
-  stage's output register and with its clamp setting. The material-colour register is shared with
-  the alpha channel, so its alpha keeps the material's value (`plan_alpha_mark`).
-- A material that sets no alpha test of its own, or already uses all 16 TEV stages, cannot be marked
-  this way; it is counted as `unmarkable` and fogged.
+distance. With Skip Unfogged on (the default) such a material is measured like any other, and its
+measured fog is none, so the fog pass leaves its pixels alone. With it off, it is stamped flat and
+fogged from depth like everything else. Either way, one that writes no depth (a glow layered over
+other geometry) writes nothing in the replay, so the surface behind it decides the fog; a J3D one
+that blends or writes no depth is a see-through layer and is held back (above).
 
 ### Exemptions
 
@@ -331,7 +337,7 @@ with one configuration.
   Deferring it would put the dome's black fog on the castle and trees behind it. A barrier material
   that is a see-through layer is held back like any other. One that reaches the capture is
   recognised by that **exact** triple (`is_barrier_fog`) and left on the game's fog; in the replay
-  it writes nothing, so its pixels take the configuration behind them. The match must stay
+  it writes nothing, so its pixels take the fog behind them. The match must stay
   exact: the game's black-fog water materials (polygon codes MA03, MA17, MA19 and MA20) are also
   black with a far end, and must be deferred.
 - **Wolf Senses.** See below.
@@ -426,9 +432,11 @@ What one fullscreen pass over the finished opaque image cannot reproduce exactly
   - For blend factors (sᵢ, dᵢ) the two differ by `f·F·(K − 1)` where `K = Σᵢ sᵢ·Π_{j>i} dⱼ`: an
     additive blend (destination factor 1) or `GX_BM_SUBTRACT` gives `K ≠ 1`. The `additive` counter
     shows such draws.
-- **Materials with fog switched off.** Skip Unfogged leaves them unfogged only where they write
-  their own depth and can be marked (see [Skip Unfogged](#skip-unfogged)); the `no-Z` and
-  `unmarkable` ones are fogged. With Skip Unfogged off, all of them are fogged.
+- **One fog amount per pixel.** The replay records the fog of the last draw that wrote a pixel, with
+  blending off. Where a surface that is not held back covers another without writing depth (a map
+  unit's overlay, a layer drawn without the depth test), the pixel takes the overlay's fog, applied
+  to the blend of both.
+- **Materials with fog switched off.** With Skip Unfogged off they are fogged like everything else.
 - **Draws the capture does not see.** `Pri0_B` particles and the game's shadows draw inside the
   scope through `GXSetFog`, so their fog is switched off like everything else, but they are not in
   the Status counts and not replayed.
@@ -446,21 +454,17 @@ The tools below need a diagnostics build (`kShowDiagnostics = true`; see [Option
    haze in vanilla but is gray-white here is a fog-off or depth-ownership difference; one that is
    *more* fogged than the fog colour in vanilla points at an additive blend.
 3. **Config IDs**: which configuration each pixel resolves to.
-4. **Replay Coverage**: per pixel, whether the replay recorded the draw's own configuration
-   (green, or orange on a see-through surface that writes depth), configuration 0 for a reason
-   (yellow merged, cyan fog-off not marked, magenta no fog block), the no-fog mark (red) or nothing
-   (blue).
+4. **Replay Coverage**: per pixel, whether the fog was measured (green), computed from depth with
+   the draw's configuration (cyan) or with the fallback (blue).
 5. **Log Diagnostics**: the configurations themselves.
 
 | Reading | Meaning |
 | :-- | :-- |
-| `fog-off` > 0, `markable` > 0 | Skip Unfogged marks those draws; red in the debug views shows where. Turning it off shows whether they are the difference |
-| `fog-off` > 0, `unmarkable` > 0 | Fog-off materials that write depth but cannot be marked (no alpha test of their own, or 16 TEV stages) |
 | `fog-off` > 0, `no-Z` > 0 | Fog-off materials that write no depth. They write nothing in the replay; the surface behind them decides the fog |
 | A surface is blue in Replay Coverage | Its depth comes from something the replay does not draw (a particle, a shadow, a directly drawn packet); it takes the fallback configuration |
-| A surface the game leaves unfogged is fogged, and is not red with Skip Unfogged on | It is not a fog-off material the replay reaches: check whether it draws in the sky lists (black in the debug views) or through a path the capture does not see |
+| A surface the game leaves unfogged is fogged with Skip Unfogged on | It is not green in Replay Coverage, or not a fog-off material the replay reaches: check whether it draws in the sky lists (black in the debug views) or through a path the capture does not see |
 | `see-through held back` rises with a surface in view | That surface is drawn after the fog pass with its own fog. A difference in its shading (not its fog) is state it inherited from the draws before it, which differ from the game's order: see the terrain-overlay exception in [See-through layers](#see-through-layers) |
-| A difference appears only with Skip Unfogged on | The replay runs in that frame; it must leave the GPU state, and aurora's viewport, as the opaque world left them (see the replay section) |
+| A difference in something drawn after the fog pass | The replay must leave the GPU state, and aurora's viewport, as the opaque world left them (see the replay section) |
 | `additive` > 0 | Additive or subtractive blends that are not held back (map units, other paths) |
 | `replay failed` or `merged` | The frame fell back to configuration 0 in places |
 
@@ -471,7 +475,8 @@ The tools below need a diagnostics build (`kShowDiagnostics = true`; see [Option
   `dComIfGd_drawXluListBG` is still an out-of-line function and is still called directly after the
   `SCENE_AFTER_OPAQUE` stage.
 - Every hook is required. Keep `install_hooks` all-or-nothing.
-- Keep `needs_id_buffer()` as the single test for both building and using the replay.
+- The stamp markers (80, 176) and slot codes are mirrored in `fog.wgsl` (`read_stamp`); change
+  both together.
 - Release builds keep `kShowDiagnostics` false: the pane shows Enabled, Skip Unfogged Geometry and
   Enable Exceptions only. Keep the diagnostics compiling with it set either way.
 - The scope opens only with the sky-depth snapshot in hand; without it the fog pass would fog what

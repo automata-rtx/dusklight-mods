@@ -45,12 +45,10 @@ struct FogUniforms {
     range: FogRange,
 }
 
-// Several configurations (fs_mixed, used whenever the frame runs the replay): a per-pixel config-ID
-// buffer, made by replaying the opaque lists with each draw forced to a flat colour, selects one of
-// up to 8 captured configs. The ID is
-// (index + 1) * 24 in red, so configs 0..7 use 24..192; anything else decodes as unstamped and
-// takes mixed.fallback_index. Red 216 (index 8, decoded as slot 9) is the "no fog" sentinel; see
-// stamped_index_at.
+// fs_mixed, used whenever the replay ran: the replay buffer, made by redrawing the opaque lists
+// offscreen, says per pixel how to fog it (read_stamp). Most pixels carry the fog amount aurora
+// itself computed for the surface there, and the configuration whose colour to mix in; the rest
+// carry a configuration to compute the fog from depth with.
 struct MixedFogEntry {
     color: vec4f,
     a: f32,
@@ -173,56 +171,57 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
     return vec4f(uniforms.color.rgb, fog_z);
 }
 
-// Returns this pixel's config index from the ID buffer, NO_FOG_INDEX, or UNSTAMPED.
-//
-// The replay's flat-ID override writes (id, 0, 0). Geometry it cannot reach (the self-drawing
-// packets: grass, flowers, dMdl_c models, 3D lines, and any other direct GX drawing) rasterizes lit
-// colours, which almost always have non-zero green or blue. Rejecting those as UNSTAMPED sends such
-// pixels to mixed.fallback_index (the config the grass and flower packets drew with) instead of
-// whichever config their red channel happens to decode to, which would flicker with the lighting.
-// Pure-red unstamped geometry could still alias.
-//
-// The Ganon barrier and fog-off draws that write no depth write nothing in the replay, so their
-// pixels carry the config of the surface behind them.
-// Slot 9 (red 216, kNoFogSlot in mod.cpp) is the "no fog in vanilla" sentinel. It is checked before
-// the `slot <= count` test, which would reject it, and cannot collide with a real config (slots
-// 1..8, red 24..192).
-const NO_FOG_INDEX: u32 = 0xFFFFFFFFu;
-const UNSTAMPED: u32 = 0xFFFFFFFEu;
+// What the replay recorded for a pixel (mod.cpp, "the replay draws every opaque shape again"):
+//   measured  red = the fog amount, green = kMarkMeasured (80), blue = the slot code.
+//   flat      red = 0, green = kMarkFlat (176), blue = the slot code: fog from depth.
+//   anything else: geometry the replay cannot recolour (grass, flowers and other directly drawn
+//   packets, which render lit colours), fogged from depth with mixed.fallback_index.
+// A slot code is (slot + 1) * 24, so slots 0..7 use 24..192, decoded within +-4. The barrier and
+// fog-off draws that write no depth write nothing, so their pixels keep what is behind them.
+const KIND_UNSTAMPED: u32 = 0u;
+const KIND_MEASURED: u32 = 1u;
+const KIND_FLAT: u32 = 2u;
 
-fn stamped_index_at(uv: vec2f) -> u32 {
-    let size = vec2<i32>(textureDimensions(config_ids));
-    let texel = clamp(vec2<i32>(uv * vec2f(size)), vec2<i32>(0i), size - 1i);
-    let c = textureLoad(config_ids, texel, 0i);
-    if c.g > 0.03 || c.b > 0.03 {
-        return UNSTAMPED;
-    }
-    let v = i32(round(c.r * 255.0));
+struct Stamp {
+    kind: u32,
+    index: u32,  // configuration slot (fallback for unstamped pixels)
+    amount: f32, // the measured fog amount (measured pixels only)
+}
+
+fn decode_slot(code: f32) -> u32 {
+    let v = i32(round(code * 255.0));
     let slot = (v + 12i) / 24i;
-    if slot == 9i && abs(v - 216i) <= 4i {
-        return NO_FOG_INDEX;
-    }
     if slot >= 1i && u32(slot) <= mixed.count && abs(v - slot * 24i) <= 4i {
         return u32(slot) - 1u;
     }
-    return UNSTAMPED;
+    return 0xFFFFFFFFu;
 }
 
-// Replay Coverage debug view. mod.cpp writes why a draw got its slot into blue as reason/255
-// (StampReason), below the 0.03 that marks a pixel unstamped.
-fn replay_coverage_color(uv: vec2f, stamped: u32) -> vec4f {
-    if stamped == UNSTAMPED {
-        return vec4f(0.0, 0.25, 1.0, 1.0);  // blue: nothing the replay draws
-    }
+fn read_stamp(uv: vec2f) -> Stamp {
     let size = vec2<i32>(textureDimensions(config_ids));
     let texel = clamp(vec2<i32>(uv * vec2f(size)), vec2<i32>(0i), size - 1i);
-    let reason = u32(round(textureLoad(config_ids, texel, 0i).b * 255.0));
-    switch reason {
-        case 1u: { return vec4f(1.0, 0.5, 0.0, 1.0); }   // orange: own config, see-through
-        case 2u: { return vec4f(1.0, 0.85, 0.0, 1.0); }  // yellow: merged into slot 0
-        case 3u: { return vec4f(0.0, 0.9, 0.9, 1.0); }   // cyan: fog-off, not marked
-        case 4u: { return vec4f(0.9, 0.0, 0.9, 1.0); }   // magenta: no fog block
-        default: { return vec4f(0.0, 0.8, 0.2, 1.0); }   // green: its own configuration
+    let c = textureLoad(config_ids, texel, 0i);
+    let marker = i32(round(c.g * 255.0));
+    let slot = decode_slot(c.b);
+    var stamp = Stamp(KIND_UNSTAMPED, mixed.fallback_index, 0.0);
+    if slot == 0xFFFFFFFFu {
+        return stamp;
+    }
+    if abs(marker - 80i) <= 3i {
+        stamp = Stamp(KIND_MEASURED, slot, c.r);
+    } else if abs(marker - 176i) <= 3i && c.r < 0.03 {
+        stamp = Stamp(KIND_FLAT, slot, 0.0);
+    }
+    return stamp;
+}
+
+// Replay Coverage debug view: green measured, cyan computed from depth with the draw's own
+// configuration, blue not drawn by the replay (computed with the fallback configuration).
+fn replay_coverage_color(stamp: Stamp) -> vec4f {
+    switch stamp.kind {
+        case 1u: { return vec4f(0.0, 0.8, 0.2, 1.0); }
+        case 2u: { return vec4f(0.0, 0.9, 0.9, 1.0); }
+        default: { return vec4f(0.0, 0.25, 1.0, 1.0); }
     }
 }
 
@@ -236,30 +235,24 @@ fn fs_mixed(in: VertexOutput) -> @location(0) vec4f {
         return vec4f(0.0);
     }
 
-    let stamped = stamped_index_at(in.uv);
-    // Checked before the config-ID visualization below, where NO_FOG_INDEX would clip to white and
-    // read as the highest config.
-    if stamped == NO_FOG_INDEX {
-        if mixed.debug_mode != 0u {
-            return vec4f(1.0, 0.0, 0.0, 1.0);  // red in every debug view = left unfogged
-        }
-        return vec4f(0.0);
-    }
+    let stamp = read_stamp(in.uv);
     if mixed.debug_mode == 3u {
-        return replay_coverage_color(in.uv, stamped);
+        return replay_coverage_color(stamp);
     }
-    let index = select(stamped, mixed.fallback_index, stamped == UNSTAMPED);
     if mixed.debug_mode == 2u {
         // Config-ID visualization: one gray level per config.
-        let value = (f32(index) + 1.0) / max(f32(mixed.count), 1.0);
+        let value = (f32(stamp.index) + 1.0) / max(f32(mixed.count), 1.0);
         return vec4f(value, value, value, 1.0);
     }
-    let entry = mixed.configs[index];
-    var range_mul = 1.0;
-    if (entry.fog_type & 0x10u) != 0u {
-        range_mul = fog_range_factor(mixed.range, in.uv.x * 2.0 - 1.0);
+    let entry = mixed.configs[stamp.index];
+    var fog_z = stamp.amount;
+    if stamp.kind != KIND_MEASURED {
+        var range_mul = 1.0;
+        if (entry.fog_type & 0x10u) != 0u {
+            range_mul = fog_range_factor(mixed.range, in.uv.x * 2.0 - 1.0);
+        }
+        fog_z = fog_z_for(entry.a, entry.b, entry.c, entry.fog_type, depth, range_mul);
     }
-    let fog_z = fog_z_for(entry.a, entry.b, entry.c, entry.fog_type, depth, range_mul);
     if mixed.debug_mode != 0u {
         return vec4f(fog_z, fog_z, fog_z, 1.0);
     }

@@ -13,19 +13,21 @@
 //                                 switch its fog off. See-through J3D materials (they blend, or
 //                                 write no depth) are held back instead (on_mat_packet_draw_pre),
 //                                 except overlays on the terrain (is_terrain_overlay).
-//   GFX_STAGE_SCENE_AFTER_OPAQUE  on_scene_after_opaque closes the scope and arms the fog pass.
-//                                 When the frame used several configurations (or Skip Unfogged has
-//                                 fog-off draws to mark), it replays the opaque lists into a
-//                                 per-pixel configuration-ID buffer, and leaves the GPU state as
-//                                 the opaque world left it.
+//   GFX_STAGE_SCENE_AFTER_OPAQUE  on_scene_after_opaque closes the scope and arms the fog pass,
+//                                 then replays the opaque lists offscreen with the game's fog on:
+//                                 aurora's own shaders write each pixel's fog amount and its
+//                                 configuration into the replay buffer. The replay leaves the GPU
+//                                 state as the opaque world left it.
 //   dComIfGd_drawXluListBG        on_xlu_list_bg_pre pushes the fog pass, then draws the held-back
 //                                 layers with their own fog, as the game composites them over a
 //                                 fogged image. mDoGph_Painter calls this function every frame
 //                                 directly after the SCENE_AFTER_OPAQUE stage, before the
 //                                 translucent lists, every framebuffer copy and bloom.
-//   render worker                 on_draw records the pass. res/fog.wgsl evaluates aurora's fog
-//                                 formula with coefficients from src/fog_math.h, and leaves alone
-//                                 every pixel whose depth is still the sky lists'.
+//   render worker                 on_draw records the pass. res/fog.wgsl mixes in each pixel's
+//                                 measured fog amount, or, where the replay could not measure it,
+//                                 evaluates aurora's fog formula from depth with coefficients from
+//                                 src/fog_math.h. It leaves alone every pixel whose depth is still
+//                                 the sky lists'.
 //
 // Every game hook is required: if any fails to attach, the mod stays inactive and the game draws
 // its own fog. Reference: docs/deferred_fog.md.
@@ -337,22 +339,27 @@ bool is_see_through_layer(J3DMaterial* material) {
     return material_blends(material) || z->getUpdateEnable() == 0;
 }
 
-// Whether the alpha test passes everything. The replay's flat stamp draws without textures and with
-// the alpha test off, so it would stamp an alpha-tested material as its whole primitive rather than
-// its cutout; a fog-off one is marked through its own alpha instead (plan_alpha_mark).
-// calcAlphaCmpID packs (comp0 << 5) + (op << 3) + comp1; GX_ALWAYS is 7.
+// Whether the material's alpha test passes everything, so the replay's full stamp (no textures,
+// alpha test off) covers exactly the pixels the material covers. A material without an alpha-test
+// block has a fixed PE block: the opaque and translucent ones pass everything, the "texture edge"
+// one tests alpha against 128. calcAlphaCmpID packs (comp0 << 5) + (op << 3) + comp1; GX_ALWAYS
+// is 7.
 bool material_alpha_test_passes_all(J3DMaterial* material) {
     J3DPEBlock* pe = material != nullptr ? material->getPEBlock() : nullptr;
-    const J3DAlphaComp* comp = pe != nullptr ? pe->getAlphaComp() : nullptr;
-    if (comp == nullptr) {
+    if (pe == nullptr) {
         return false;
+    }
+    const J3DAlphaComp* comp = pe->getAlphaComp();
+    if (comp == nullptr) {
+        const u32 type = pe->getType();
+        return type == 'PEOP' || type == 'PEXL';
     }
     constexpr uint16_t kAlways = 7;
     return ((comp->mID >> 5) & 7) == kAlways && (comp->mID & 7) == kAlways;
 }
 
-// How the replay marks a fog-off, alpha-tested material through its own alpha
-// (stamp_no_fog_through_alpha). Read from the material's blocks, which its display list was built
+// How the replay stamps a material through its own TEV stages and alpha test
+// (stamp_measured_through_alpha). Read from the material's blocks, which its display list was built
 // from.
 struct AlphaMark {
     uint8_t stageCount = 0;                // the material's TEV stages; the mark stage follows them
@@ -360,15 +367,14 @@ struct AlphaMark {
     GXBool alphaClamp = GX_TRUE;           // that stage's clamp setting
     uint8_t colorChanCount = 0;            // its colour channels
     uint8_t matAlpha = 255;                // its material colour's alpha, which ALPHA0 may read
-    J3DTevOrderInfo lastOrder{};           // its last stage's order (stamp_no_fog_through_alpha)
+    J3DTevOrderInfo lastOrder{};           // its last stage's order
 };
 
-// False when the material cannot be marked: it sets no alpha test of its own, has no TEV stages
-// to read, or already uses all 16.
+// False when the material cannot be stamped this way: it has no TEV stages to read, or already uses
+// all 16.
 bool plan_alpha_mark(J3DMaterial* material, AlphaMark& out) {
-    J3DPEBlock* pe = material != nullptr ? material->getPEBlock() : nullptr;
     J3DTevBlock* tev = material != nullptr ? material->getTevBlock() : nullptr;
-    if (pe == nullptr || pe->getAlphaComp() == nullptr || tev == nullptr) {
+    if (tev == nullptr) {
         return false;
     }
     const uint8_t stages = tev->getTevStageNum();
@@ -464,15 +470,8 @@ bool g_drawingHeldBack = false;   // draw_held_back_layers is drawing them
 
 char g_statusText[256] = "Waiting for the first frame";
 
-// The configuration-ID buffer is used when the frame has more than one configuration, when Skip
-// Unfogged has fog-off draws to mark, or when the Replay Coverage debug view shows the buffer. The
-// replay and the fog pass both ask this one function.
+// The Replay Coverage debug view (kShowDiagnostics builds).
 constexpr uint32_t kDebugReplayCoverage = 3;
-
-bool needs_id_buffer() {
-    return g_frameConfigCount > 1 || (g_skipUnfogged && fog_off_markable() > 0) ||
-           g_debugView == kDebugReplayCoverage;
-}
 
 // Wolf Senses replaces every environment fog with black fog over a short range
 // (dKy_WolfPowerup_FogNearFar). Black fog only scales colour, (1 - f) * x, so a multiplicative
@@ -532,28 +531,27 @@ bool capture_material_fog(J3DMaterial* material) {
 // Configuration-ID replay
 // ---------------------------------------------------------------------------------------------
 
-// The replay draws every opaque shape in a flat colour that encodes its configuration: red =
-// (slot + 1) * 24, green 0, so slots 0..7 write 24..192. kNoFogSlot writes 216: "the game draws
-// this pixel with no fog" (Skip Unfogged). res/fog.wgsl decodes red to a slot within +-4 and sends
-// any pixel with green or blue above 0.03 (lit geometry the replay could not recolour) to the grass
-// and flower configuration.
-constexpr uint32_t kNoFogSlot = 8;
-static_assert(kNoFogSlot >= kMaxFogConfigs, "the no-fog slot must not collide with a real one");
-static_assert((kNoFogSlot + 1) * 24 <= 255, "the no-fog slot must fit in the red channel");
+// The replay draws every opaque shape again, offscreen, in colours that the fog pass reads per
+// pixel (res/fog.wgsl, read_stamp):
+//   measured  red = the fog amount aurora computed for that pixel, green = kMarkMeasured,
+//             blue = the configuration slot, which gives the fog colour.
+//   flat      red = 0, green = kMarkFlat, blue = the slot. The fog pass computes the fog amount
+//             from depth with that slot's configuration.
+// A slot is written as (slot + 1) * 24 (24..192) and decoded within +-4. A pixel whose green is
+// neither marker (geometry the replay cannot recolour: grass, flowers and other directly drawn
+// packets) takes the grass and flower configuration, with the fog computed from depth.
+//
+// The measured stamp keeps the material's fog and sets the draw's colour to (0, marker, slot) and
+// the fog colour to (1, marker, slot). Aurora's shader mixes the two by the fog amount f, which
+// leaves green and blue as they are and writes f into red: f is the game's own fog, computed for
+// that fragment, at its own depth, with its own fog type and range adjustment.
+constexpr u8 kMarkMeasured = 80;
+constexpr u8 kMarkFlat = 176;
 
-constexpr u8 slot_red(uint32_t slot) {
+constexpr u8 slot_code(uint32_t slot) {
     return static_cast<u8>((slot + 1) * 24);
 }
-
-// Why a draw got its slot, for the Replay Coverage debug view only. Written to blue as reason/255,
-// at most 7/255, below the 0.03 the fog pass treats as unstamped, so the fog itself ignores it.
-enum class StampReason : u8 {
-    OwnConfig = 0,       // the draw's own configuration
-    OwnConfigBlended = 1,  // the same, on a see-through surface that writes depth
-    Merged = 2,          // its configuration did not fit in the table: slot 0
-    FogOffFogged = 3,    // fog-off, but not marked (Skip Unfogged off, or unmarkable): slot 0
-    NoFogBlock = 4,      // no fog block; it inherits whatever fog was set last: slot 0
-};
+static_assert(slot_code(kMaxFogConfigs - 1) <= 255, "every slot must fit in the blue channel");
 
 // The stamps are written as small display lists, as J3D materials program the GPU, never through
 // GX API calls. The API keeps its own copy of registers that pack several settings (genMode, the
@@ -663,32 +661,46 @@ void put_no_fog(StampList& dl) {
     dl.bp(0xF1u << 24);  // fog type none
 }
 
-void stamp_replay_id(
-    J3DMaterial* material, uint32_t slot, StampReason reason = StampReason::OwnConfig) {
+// The fog colour register, as GXSetFog writes it. The fog parameters are left as the material's
+// display list (or the game's last GXSetFog) set them.
+void put_fog_color(StampList& dl, u8 r, u8 g, u8 b) {
+    dl.bp(0xF2u << 24 | static_cast<u32>(r) << 16 | static_cast<u32>(g) << 8 | b);
+}
+
+// A one-stage stamp over the whole primitive (no textures, alpha test passes everything) in the
+// colour (0, marker, slot). Measured: the fog stays on and the fog colour is set to (1, marker,
+// slot). Flat: the fog is switched off.
+void stamp_full(J3DMaterial* material, uint32_t slot, bool measured) {
     StampList& dl = g_stampList;
+    const u8 marker = measured ? kMarkMeasured : kMarkFlat;
     put_gen_mode(dl, material, 1, 1);
     dl.bp(0x28u << 24 | tev_order_half(GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0) |
           tev_order_half(GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR_NULL) << 12);
     put_pass_stage(dl, 0, GX_CC_RASC, GX_CA_RASA, 1);
     dl.xf(0x100E, kUnlitChannel);  // COLOR0
     dl.xf(0x1010, kUnlitChannel);  // ALPHA0
-    put_mat_color(dl, GXColor{slot_red(slot), 0, static_cast<u8>(reason), 255});
+    put_mat_color(dl, GXColor{0, marker, slot_code(slot), 255});
     put_blend(dl, false, GX_BL_ONE, GX_BL_ZERO);
     dl.bp(0xF3u << 24 | GX_ALWAYS << 16 | GX_ALWAYS << 19);  // alpha test passes everything
-    put_no_fog(dl);
+    if (measured) {
+        put_fog_color(dl, 255, marker, slot_code(slot));
+    } else {
+        put_no_fog(dl);
+    }
     dl.call();
     g_stampedInPacket = true;
 }
 
-// Marks a fog-off, alpha-tested material with the no-fog slot where its alpha test passes, so only
-// its visible cutout is marked and the replay's depth matches the frame's. The material's display
-// list has already set its textures, TEV stages, alpha test and Z mode; this keeps all of them and
-// appends one stage that outputs the no-fog colour with the alpha the material's last stage wrote,
-// unchanged. The colour comes from channel COLOR0, switched to its material colour register. That
-// register is shared with ALPHA0, whose own setting is left as the material set it, so its alpha
-// keeps the material's value. TEV orders are stored in pairs, so a new stage that is the second of
-// a pair is written together with the material's last stage, from its TEV block.
-void stamp_no_fog_through_alpha(J3DMaterial* material, const AlphaMark& mark) {
+// The measured stamp, through the material's own TEV stages and alpha test, so only the pixels the
+// material keeps are stamped (the cut-outs of foliage, fences and grates show what is behind them)
+// and the replay's depth matches the frame's. The material's display list has already set its
+// textures, TEV stages, alpha test, Z mode and fog; this keeps all of them and appends one stage
+// that outputs (0, marker, slot) with the alpha the material's last stage wrote, unchanged. The
+// colour comes from channel COLOR0, switched to its material colour register. That register is
+// shared with ALPHA0, whose own setting is left as the material set it, so its alpha keeps the
+// material's value. TEV orders are stored in pairs, so a new stage that is the second of a pair is
+// written together with the material's last stage, from its TEV block.
+void stamp_measured_through_alpha(J3DMaterial* material, const AlphaMark& mark, uint32_t slot) {
     StampList& dl = g_stampList;
     const u32 stage = mark.stageCount;
     put_gen_mode(dl, material, std::max<u32>(mark.colorChanCount, 1), stage + 1);
@@ -703,9 +715,9 @@ void stamp_no_fog_through_alpha(J3DMaterial* material, const AlphaMark& mark) {
     }
     put_pass_stage(dl, stage, GX_CC_RASC, mark.alphaSource, mark.alphaClamp ? 1 : 0);
     dl.xf(0x100E, kUnlitChannel);  // COLOR0 only
-    put_mat_color(dl, GXColor{slot_red(kNoFogSlot), 0, 0, mark.matAlpha});
+    put_mat_color(dl, GXColor{0, kMarkMeasured, slot_code(slot), mark.matAlpha});
     put_blend(dl, false, GX_BL_ONE, GX_BL_ZERO);
-    put_no_fog(dl);
+    put_fog_color(dl, 255, kMarkMeasured, slot_code(slot));
     dl.call();
     g_stampedInPacket = true;
 }
@@ -720,15 +732,6 @@ void stamp_nothing() {
     g_stampedInPacket = true;
 }
 
-// In the frame, a draw whose fog was captured ends with its fog switched off
-// (capture_material_fog); the restored replay draw ends the same way.
-void end_as_captured(J3DMaterial* material) {
-    FogConfig config;
-    if (material_fog(material, config) == MaterialFog::Live && !is_barrier_fog(config)) {
-        GXSetFog(GX_FOG_NONE, 0.0f, 0.0f, 0.0f, 0.0f, GXColor{0, 0, 0, 0});
-    }
-}
-
 // Re-issues a stamped packet's display lists in the order J3DMatPacket::draw issues them (the
 // material's, then each shape packet's), leaving the GPU as the same draw left it in the frame.
 void restore_packet_state(J3DMatPacket* packet) {
@@ -740,49 +743,76 @@ void restore_packet_state(J3DMatPacket* packet) {
             shape->getDisplayListObj()->callDL();
         }
     }
-    end_as_captured(packet->getMaterial());
 }
 
-// Replay, one material draw: stamp its slot, the no-fog slot, or nothing.
+// The fog the replay's GPU state carries now: the last material fog stamped, or the game's last
+// GXSetFog. A material without a fog block inherits it, as in the game, and is measured with it.
+// Until the replay has set a fog, the inherited one is the frame's (switched off), so such a
+// material is stamped flat instead.
+uint32_t g_replayFogSlot = 0;
+bool g_replayFogLive = false;
+
+uint32_t slot_or_main(const FogConfig& config) {
+    const uint32_t slot = find_frame_config(config);
+    return slot == kMaxFogConfigs ? 0 : slot;
+}
+
+// The measured stamp: through the material's own stages when they can be read, else over the whole
+// primitive when its alpha test passes everything. False when neither applies.
+bool stamp_measured(J3DMaterial* material, uint32_t slot) {
+    AlphaMark mark;
+    if (plan_alpha_mark(material, mark)) {
+        stamp_measured_through_alpha(material, mark, slot);
+        return true;
+    }
+    if (material_alpha_test_passes_all(material)) {
+        stamp_full(material, slot, true);
+        return true;
+    }
+    return false;
+}
+
+// Replay, one material draw: measure its fog, stamp its slot for the fog pass to compute, or write
+// nothing.
 void replay_stamp_material(J3DMaterial* material) {
     FogConfig config;
     const MaterialFog state = material_fog(material, config);
     if (state == MaterialFog::Live && is_barrier_fog(config)) {
-        stamp_nothing();  // the dome's pixels take the configuration of whatever is behind it
+        stamp_nothing();  // the dome's pixels take the fog of whatever is behind it
+        g_replayFogLive = false;  // its black fog is no draw's to inherit
         return;
     }
     const bool ownsDepth = material_owns_depth(material);
     if (state == MaterialFog::Off && !ownsDepth) {
-        // A fog-off draw that writes no depth (a glow or swirl layered over other geometry) has no
-        // configuration of its own to stamp, and stamping one would replace the ID of the surface
-        // whose depth the fog pass uses there, including that surface's no-fog mark.
+        // A fog-off draw that writes no depth (a glow or swirl layered over other geometry) would
+        // replace the fog of the surface behind it with none.
         stamp_nothing();
         return;
     }
-    if (state == MaterialFog::Off && g_skipUnfogged && ownsDepth) {
-        if (material_alpha_test_passes_all(material)) {
-            stamp_replay_id(material, kNoFogSlot);
-            return;
-        }
-        AlphaMark mark;
-        if (plan_alpha_mark(material, mark)) {
-            stamp_no_fog_through_alpha(material, mark);
-            return;
-        }
+    if (state == MaterialFog::Off) {
+        g_replayFogLive = false;  // its display list switched the fog off
     }
-    if (state == MaterialFog::Live) {
-        const uint32_t slot = find_frame_config(config);
-        if (slot == kMaxFogConfigs) {
-            stamp_replay_id(material, 0, StampReason::Merged);
-        } else {
-            stamp_replay_id(material, slot,
-                ownsDepth && material_blends(material) ? StampReason::OwnConfigBlended
-                                                       : StampReason::OwnConfig);
-        }
+    if (state == MaterialFog::Off && !g_skipUnfogged) {
+        stamp_full(material, 0, false);  // fogged like everything else, from depth
         return;
     }
-    stamp_replay_id(material, 0,
-        state == MaterialFog::Off ? StampReason::FogOffFogged : StampReason::NoFogBlock);
+    if (state == MaterialFog::NoBlock && !g_replayFogLive) {
+        stamp_full(material, 0, false);
+        return;
+    }
+    // Live fog, inherited fog (no fog block), or fog switched off with Skip Unfogged on, which
+    // measures as no fog at all.
+    uint32_t slot = 0;
+    if (state == MaterialFog::Live) {
+        slot = slot_or_main(config);
+        g_replayFogSlot = slot;
+        g_replayFogLive = true;
+    } else if (state == MaterialFog::NoBlock) {
+        slot = g_replayFogSlot;
+    }
+    if (!stamp_measured(material, slot)) {
+        stamp_full(material, slot, false);
+    }
 }
 
 // The opaque lists the scope covers, without the Pri0_B particles and the game's shadows that are
@@ -815,20 +845,27 @@ bool replay_config_ids(uint32_t width, uint32_t height) {
         return false;
     }
     J3DShape::resetVcdVatCache();
-    GXSetViewport(0.0f, 0.0f, static_cast<f32>(width), static_cast<f32>(height), 0.0f, 1.0f);
+    // The game's own logical viewport, so aurora places the range-adjustment centre as it does in
+    // the frame, then the render viewport and scissor over the whole offscreen target, which is
+    // the frame's size.
+    GXSetViewport(viewport[0], viewport[1], viewport[2], viewport[3], viewport[4], viewport[5]);
     GXSetViewportRender(0.0f, 0.0f, static_cast<f32>(width), static_cast<f32>(height), 0.0f, 1.0f);
     GXSetScissorRender(0, 0, width, height);
 
     // The replay issues the frame's own draws in the frame's order, and every stamp is undone after
     // its draw (restore_packet_state), so the GPU state it ends with is the state the opaque world
-    // ended with. Nothing is reset afterwards: J3DSys::reinitGX would leave J3D defaults (a null
-    // texture in every texture slot, alpha writes off, black ambient colours, no fog) under
-    // everything the game draws later in the frame.
+    // ended with, except the fog: the replay keeps the game's fog, where the frame switched it
+    // off, so it switches it off once at the end. Nothing else is reset: J3DSys::reinitGX would
+    // leave J3D defaults (a null texture in every texture slot, alpha writes off, black ambient
+    // colours) under everything the game draws later in the frame.
     J3DModel* savedModel = j3dSys.getModel();
     j3dSys.setModel(nullptr);
+    g_replayFogSlot = 0;
+    g_replayFogLive = false;
     g_replayActive = true;
     draw_opaque_scene_lists();
     g_replayActive = false;
+    GXSetFog(GX_FOG_NONE, 0.0f, 0.0f, 0.0f, 0.0f, GXColor{0, 0, 0, 0});
     j3dSys.setModel(savedModel);
     J3DShape::resetVcdVatCache();
 
@@ -861,11 +898,25 @@ bool replay_config_ids(uint32_t width, uint32_t height) {
 // Capture hooks
 // ---------------------------------------------------------------------------------------------
 
-// GXSetFog and GFSetFog (same signature): during the replay, force the fog off; inside the scope,
-// capture the configuration and switch it off.
+// GXSetFog and GFSetFog (same signature): during the replay, note which slot the fog is and let it
+// through; inside the scope, capture the configuration and switch it off.
 HookAction on_set_fog_pre(ModContext*, void* args, void*, void*) {
     if (g_replayActive) {
-        mods::arg_ref<GXFogType>(args, 0) = GX_FOG_NONE;
+        // The replay keeps the game's fog, so draws that inherit it are measured with it.
+        if (mods::arg<GXFogType>(args, 0) != GX_FOG_NONE) {
+            FogConfig config;
+            config.type = static_cast<uint8_t>(mods::arg<GXFogType>(args, 0));
+            config.startZ = mods::arg<float>(args, 1);
+            config.endZ = mods::arg<float>(args, 2);
+            config.nearZ = mods::arg<float>(args, 3);
+            config.farZ = mods::arg<float>(args, 4);
+            config.color = mods::arg<GXColor>(args, 5);
+            read_range_adj_from_env(config.adj);
+            g_replayFogSlot = slot_or_main(config);
+            g_replayFogLive = true;
+        } else {
+            g_replayFogLive = false;
+        }
         return HOOK_CONTINUE;
     }
     if (!g_scopeActive) {
@@ -938,7 +989,6 @@ void on_bgp_draw_simple_post(ModContext*, void* args, void*, void*) {
     J3DDisplayListObj* dl = material != nullptr ? material->getSharedDisplayListObj() : nullptr;
     if (dl != nullptr && !j3dSys.checkFlag(2)) {
         dl->callDL();
-        end_as_captured(material);
     }
 }
 
@@ -1343,7 +1393,7 @@ void push_fog_quad() {
     const uint32_t debugMode = g_debugView;
     GfxRange range{0, 0};
 
-    if (needs_id_buffer() && g_configIdView != nullptr) {
+    if (g_configIdView != nullptr) {
         MixedFogUniforms uniforms{};
         for (uint32_t i = 0; i < g_frameConfigCount; ++i) {
             MixedFogEntry& e = uniforms.configs[i];
@@ -1449,7 +1499,7 @@ void update_status_line() {
         "Deferring fog (%u draws, %u config%s%s%s; %u see-through held back%s; %u shared-DL, "
         "%u fog-off (%u markable, %u by alpha/%u no-Z/%u unmarkable), %u additive/%u no-Z)",
         g_capturedDrawCount, g_frameConfigCount, g_frameConfigCount == 1 ? "" : "s", merged,
-        needs_id_buffer() && g_configIdView == nullptr ? ", replay failed" : "", g_heldBackCount,
+        g_configIdView == nullptr ? ", replay failed" : "", g_heldBackCount,
         overflow, g_sharedDlFogCount, g_fogOffCount, fog_off_markable(),
         g_fogOffAlphaTested, g_fogOffNoDepth, g_fogOffUnmarkable, g_overUnityCount,
         g_overUnityNoDepth);
@@ -1523,8 +1573,7 @@ void on_scene_begin(ModContext*, const GfxStageContext*, void*) {
     g_scopeActive = true;
 }
 
-// GFX_STAGE_SCENE_AFTER_OPAQUE: closes the scope, arms the fog pass and, when the frame needs it,
-// builds the configuration-ID buffer.
+// GFX_STAGE_SCENE_AFTER_OPAQUE: closes the scope, arms the fog pass and runs the replay.
 void on_scene_after_opaque(ModContext*, const GfxStageContext*, void*) {
     if (!g_scopeActive) {
         return;
@@ -1541,7 +1590,7 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext*, void*) {
     g_quadArmed = g_frameConfigCount > 0;
     g_lastFrameDeferred = g_quadArmed;
 
-    if (g_quadArmed && needs_id_buffer()) {
+    if (g_quadArmed) {
         bool ok = false;
         if (draw_lists_ready()) {
             GfxResolveDesc desc = GFX_RESOLVE_DESC_INIT;
@@ -1566,7 +1615,7 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext*, void*) {
         }
     }
 
-    const bool replaying = g_quadArmed && needs_id_buffer();
+    const bool replaying = g_quadArmed;
     if (replaying != g_wasReplaying && diagnostic_logging()) {
         char line[128];
         if (replaying) {
@@ -1654,8 +1703,7 @@ void add_status_line(UiElementHandle parent) {
 constexpr const char* kSkipUnfoggedHelp =
     "The game draws some surfaces with fog switched off, so they keep their own colour at any "
     "distance. On: they stay unfogged, as the game draws them. Off: they are fogged like "
-    "everything else. Costs one extra pass over the world's geometry in frames that have such "
-    "surfaces.";
+    "everything else.";
 
 constexpr const char* kExceptionsHelp =
     "Enables exceptions to the mod's functionality where deemed necessary. Leave this on.";
