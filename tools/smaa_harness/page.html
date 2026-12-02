@@ -29,7 +29,40 @@ async function makeRunner(opts) {
   const U = GPUTextureUsage;
   const mk = (format, usage) => device.createTexture({ size: [W, H], format, usage });
   const mod = (code) => device.createShaderModule({ code });
-  const edgePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(edgeSrc), entryPoint: 'edge_detection' } });
+  // Edge-detector variants. 'luma' is the mod's shader, untouched. 'colour' is a harness-only variant
+  // for comparison: edges come from the largest per-channel step (same threshold and local-contrast
+  // rule), and the bright-side polarity from the sign of that dominant channel's step.
+  const marker = '    var edges = luma_edges;', pol = '    let signed_lt = vec2f(L - Lleft, L - Ltop);';
+  if (!edgeSrc.includes(marker) || !edgeSrc.includes(pol)) throw new Error('edge_detection.wgsl changed: update the colour variant patcher');
+  const colourFns = `
+fn cdelta(a: vec2i, b: vec2i, dims: vec2u) -> f32 {
+    let d = abs(textureLoad(scene_color, clamp_coord(a, dims), 0i).rgb - textureLoad(scene_color, clamp_coord(b, dims), 0i).rgb);
+    return max(max(d.r, d.g), d.b);
+}
+// Signed step a - b of whichever channel changes most.
+fn sdelta(a: vec2i, b: vec2i, dims: vec2u) -> f32 {
+    let d = textureLoad(scene_color, clamp_coord(a, dims), 0i).rgb - textureLoad(scene_color, clamp_coord(b, dims), 0i).rgb;
+    let m = abs(d);
+    if (m.r >= m.g && m.r >= m.b) { return d.r; }
+    if (m.g >= m.b) { return d.g; }
+    return d.b;
+}
+`;
+  const colourBlock = `
+    var colour_edges: vec2f;
+    {
+        let dl = vec2f(cdelta(p, p + vec2i(-1i, 0i), dims), cdelta(p, p + vec2i(0i, -1i), dims));
+        let dr = vec2f(cdelta(p, p + vec2i(1i, 0i), dims), cdelta(p, p + vec2i(0i, 1i), dims));
+        let d2 = vec2f(cdelta(p + vec2i(-1i, 0i), p + vec2i(-2i, 0i), dims), cdelta(p + vec2i(0i, -1i), p + vec2i(0i, -2i), dims));
+        let m = max(max(dl, dr), d2);
+        let fd = max(m.x, m.y);
+        colour_edges = step(vec2f(uniforms.threshold), dl) * step(vec2f(fd), uniforms.local_contrast_factor * dl);
+    }
+    var edges = colour_edges;`;
+  const colourSrc = edgeSrc.replace('@compute', colourFns + '@compute').replace(marker, colourBlock)
+    .replace(pol, '    let signed_lt = vec2f(sdelta(p, p + vec2i(-1i, 0i), dims), sdelta(p, p + vec2i(0i, -1i), dims));');
+  const edgePipes = {};
+  for (const [k, v] of Object.entries({ luma: edgeSrc, colour: colourSrc })) edgePipes[k] = device.createComputePipeline({ layout: 'auto', compute: { module: mod(v), entryPoint: 'edge_detection' } });
   const weightPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(weightSrc), entryPoint: 'blend_weights' } });
   const blendMod = mod(blendSrc);
   const drawPipe = device.createRenderPipeline({
@@ -51,7 +84,8 @@ async function makeRunner(opts) {
     return buf;
   };
 
-  return async function smaa(scene, flags, debug) {
+  return async function smaa(scene, flags, debug, edgeKind) {
+    const edgePipe = edgePipes[edgeKind || 'luma'];
     const useGeo = (flags & 1) !== 0;
     const color = mk('rgba8unorm', U.TEXTURE_BINDING | U.COPY_DST | U.COPY_SRC);
     const normal = mk('rgb10a2unorm', U.TEXTURE_BINDING | U.COPY_DST);
@@ -137,8 +171,8 @@ window.run = async (data, opts, crops, zones) => {
     const truth = data[name].truth ? b64(data[name].truth) : await loadPng('/tools/smaa_harness/testdata/ground-truth/' + name + '-16x.png');
     const outs = { aliased: scene.colour };
     // flags: bit 0 geometric edges, bit 1 thin-line handling, bit 2 diagonal staircases (see blend_weights.wgsl)
-    for (const [key, flags] of [['smaa', 0], ['thin', 2], ['diag', 4], ['both', 6], ['geo', 1], ['bothgeo', 7]]) {
-      const r = await run(scene, flags); errors.push(...r.errors); outs[key] = r.rgba;
+    for (const [key, flags, kind] of [['smaa', 0, 'luma'], ['both', 6, 'luma'], ['csmaa', 0, 'colour'], ['cboth', 6, 'colour']]) {
+      const r = await run(scene, flags, 0, kind); errors.push(...r.errors); outs[key] = r.rgba;
     }
     if (opts.dump) {
       const raw = {};
@@ -155,8 +189,8 @@ window.run = async (data, opts, crops, zones) => {
       for (const k of Object.keys(outs)) m[k] = score(outs[k], truth, rect);
       metrics.push(m);
     }
-    const panels = [['1 aliased', outs.aliased], ['2 ground truth (16x16)', truth], ['3 SMAA as it is now', outs.smaa],
-      ['4 + thin-line fix', outs.thin], ['5 + diagonals only', outs.diag], ['6 + thin-line fix and diagonals', outs.both]];
+    const panels = [['1 aliased', outs.aliased], ['2 ground truth (16x16)', truth], ['3 SMAA, colour edges', outs.csmaa],
+      ['4 SMAA, colour edges + thin lines + diagonals', outs.cboth]];
     files[name + '-full.png'] = collage(panels, [0, 0, W, H], 1);
     for (const [cname, rect, zoom] of (crops[name] || [])) files[name + '-' + cname + '.png'] = collage(panels, rect, zoom);
   }

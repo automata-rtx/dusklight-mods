@@ -3,7 +3,7 @@
 //
 //   NODE_PATH=$(npm root -g) node tools/smaa_harness/run.js <out-dir> [key=value ...] [crop=Scene:name:x,y,w,h,zoom ...]
 //
-// Every collage is 2 columns, 3 rows: aliased | ground truth, SMAA now | + thin-line fix, + diagonals only | + both.
+// Every collage is 2x2: aliased | ground truth, SMAA with colour edges | the same plus thin-line and diagonal handling.
 // Serves the repo root from a throwaway local server (the page needs a secure context, which
 // localhost is, and fetches the real shaders from mods/smaa/res), then shuts it down.
 // Options default to SMAA's reference values: threshold=0.10 localContrast=2.0 maxSteps=16, and
@@ -85,7 +85,7 @@ const server = http.createServer((req, res) => {
   const lines = [];
   lines.push('options ' + JSON.stringify(opts));
   lines.push('error vs the 16x16 ground truth. Each cell: mean error (0-255) / % of pixels off by >8 / % off by >32. Lower is better.');
-  const cols = [['aliased', 'aliased'], ['smaa', 'now'], ['thin', '+thin'], ['diag', '+diag'], ['both', '+both'], ['geo', 'geo'], ['bothgeo', 'both+geo']];
+  const cols = [['aliased', 'aliased'], ['smaa', 'luma'], ['both', 'luma+fixes'], ['csmaa', 'colour'], ['cboth', 'colour+fixes']];
   lines.push('zone'.padEnd(34) + cols.map(([, l]) => l.padStart(19)).join(''));
   for (const m of r.metrics) {
     lines.push((m.scene + ' ' + m.zone).padEnd(34) + cols.map(([k]) => (m[k].mae.toFixed(2) + ' / ' + m[k].over8.toFixed(1) + ' / ' + m[k].over32.toFixed(1)).padStart(19)).join(''));
