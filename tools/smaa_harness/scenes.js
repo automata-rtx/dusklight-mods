@@ -112,10 +112,13 @@ function trace(scene, sx, sy) {
       let s = Math.max(b - sq, 0);
       if (s1 < 0 || s >= best) continue;
       const end = Math.min(s1, best);
-      for (let it = 0; it < 220 && s < end; it++) {
+      // A hit must land on the surface (within a thousandth of a pixel). A looser tolerance counts
+      // rays that pass just outside a sharp edge as hits, and the field's gradient there points
+      // diagonally off the edge instead of along a face.
+      for (let it = 0; it < 400 && s < end; it++) {
         const d = pr.sdf(dx * s, dy * s, dz * s), pix = s * pixPerS;
-        if (d < 0.04 * pix + 1e-5) { if (s < best) { best = s; hitPlane = null; hitPrim = pr; } break; }
-        s += Math.max(d * 0.92, 0.02 * pix);
+        if (d < 0.001 * pix) { if (s < best) { best = s; hitPlane = null; hitPrim = pr; } break; }
+        s += d * 0.95;
       }
     }
     if (!isFinite(best)) return { sky: true, c: scene.sky(sx - 0.5, sy - 0.5), n: null, z: 0 };
@@ -123,7 +126,9 @@ function trace(scene, sx, sy) {
     let n;
     if (hitPlane) n = hitPlane.n;
     else {
-      const h = Math.max(0.1 * best * pixPerS, 1e-4), f = hitPrim.sdf;
+      // Central differences over a step much smaller than a pixel: a hit within the tolerance of a
+      // sharp edge (a cube's) would otherwise straddle it and shade the pixel with a blended normal.
+      const h = Math.max(0.01 * best * pixPerS, 1e-5), f = hitPrim.sdf;
       n = [f(x + h, y, z) - f(x - h, y, z), f(x, y + h, z) - f(x, y - h, z), f(x, y, z + h) - f(x, y, z - h)];
       const l = Math.hypot(...n) || 1; n = [n[0] / l, n[1] / l, n[2] / l];
     }
