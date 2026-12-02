@@ -84,7 +84,8 @@ fn sdelta(a: vec2i, b: vec2i, dims: vec2u) -> f32 {
     return buf;
   };
 
-  return async function smaa(scene, flags, debug, edgeKind) {
+  return async function smaa(scene, flags, debug, edgeKind, over) {
+    const saved = { ...opts }; Object.assign(opts, over || {});
     const edgePipe = edgePipes[edgeKind || 'luma'];
     const useGeo = (flags & 1) !== 0;
     const color = mk('rgba8unorm', U.TEXTURE_BINDING | U.COPY_DST | U.COPY_SRC);
@@ -97,6 +98,7 @@ fn sdelta(a: vec2i, b: vec2i, dims: vec2u) -> f32 {
     const blend = mk('rgba8unorm', U.STORAGE_BINDING | U.TEXTURE_BINDING | U.COPY_SRC);
     const target = mk('rgba8unorm', U.RENDER_ATTACHMENT | U.COPY_DST | U.COPY_SRC);
     const ub = uniformBuf(flags, debug);
+    Object.assign(opts, saved);
     const cv = color.createView(), ev = edges.createView(), bv = blend.createView();
     // Same stand-in rule as the mod: with geometric edges off, the colour view fills both slots.
     const nv = useGeo ? normal.createView() : cv, dv = useGeo ? depth.createView() : cv;
@@ -163,6 +165,22 @@ function collage(panels, region, zoom) {
   return c.toDataURL('image/png');
 }
 
+// Parameter sweep: configs = [{ label, flags, over }]. Returns the whole-scene and per-zone mean error of each.
+window.sweep = async (data, opts, configs, zones) => {
+  const run = await makeRunner(opts);
+  const rows = configs.map((c) => ({ label: c.label, scores: {} }));
+  for (const name of Object.keys(data)) {
+    const scene = { colour: b64(data[name].colour), nrm: new Uint32Array(b64(data[name].nrm).buffer), depth: new Float32Array(b64(data[name].depth).buffer) };
+    const truth = await loadPng('/tools/smaa_harness/testdata/ground-truth/' + name + '-16x.png');
+    for (const [i, c] of configs.entries()) {
+      const r = await run(scene, c.flags, 0, c.kind || 'luma', c.over);
+      rows[i].scores[name + ' whole'] = score(r.rgba, truth, [0, 0, W, H]).mae;
+      for (const [zn, rect] of zones[name]) rows[i].scores[name + ' ' + zn] = score(r.rgba, truth, rect).mae;
+    }
+  }
+  return rows;
+};
+
 window.run = async (data, opts, crops, zones) => {
   const run = await makeRunner(opts);
   const files = {}, metrics = [], errors = [];
@@ -171,8 +189,12 @@ window.run = async (data, opts, crops, zones) => {
     const truth = data[name].truth ? b64(data[name].truth) : await loadPng('/tools/smaa_harness/testdata/ground-truth/' + name + '-16x.png');
     const outs = { aliased: scene.colour };
     // flags: bit 0 geometric edges, bit 1 thin-line handling, bit 2 diagonal staircases (see blend_weights.wgsl)
-    for (const [key, flags, kind] of [['smaa', 0, 'luma'], ['both', 6, 'luma'], ['csmaa', 0, 'colour'], ['cboth', 6, 'colour']]) {
-      const r = await run(scene, flags, 0, kind); errors.push(...r.errors); outs[key] = r.rgba;
+    // geo=1: geometric-edge diagnosis (all with the thin-line and diagonal fixes on): luma only, + normals and depth,
+    // + normals only, + depth only. Thresholds above the largest possible step switch a test off.
+    const list = opts.geo ? [['smaa', 6, 'luma'], ['both', 7, 'luma'], ['csmaa', 7, 'luma', { depthThreshold: 9 }], ['cboth', 7, 'luma', { normalThreshold: 9 }]]
+      : [['smaa', 0, 'luma'], ['both', 6, 'luma'], ['csmaa', 0, 'colour'], ['cboth', 6, 'colour']];
+    for (const [key, flags, kind, over] of list) {
+      const r = await run(scene, flags, 0, kind, over); errors.push(...r.errors); outs[key] = r.rgba;
     }
     if (opts.dump) {
       const raw = {};
@@ -189,8 +211,11 @@ window.run = async (data, opts, crops, zones) => {
       for (const k of Object.keys(outs)) m[k] = score(outs[k], truth, rect);
       metrics.push(m);
     }
-    const panels = [['1 aliased', outs.aliased], ['2 ground truth (16x16)', truth], ['3 SMAA, colour edges', outs.csmaa],
-      ['4 SMAA, colour edges + thin lines + diagonals', outs.cboth]];
+    const panels = opts.geo
+      ? [['1 aliased', outs.aliased], ['2 ground truth (16x16)', truth], ['3 luma edges only (with fixes)', outs.smaa], ['4 + normal and depth edges', outs.both],
+         ['5 + normal edges only', outs.csmaa], ['6 + depth edges only', outs.cboth]]
+      : [['1 aliased', outs.aliased], ['2 ground truth (16x16)', truth], ['3 SMAA, colour edges', outs.csmaa],
+         ['4 SMAA, colour edges + thin lines + diagonals', outs.cboth]];
     files[name + '-full.png'] = collage(panels, [0, 0, W, H], 1);
     for (const [cname, rect, zoom] of (crops[name] || [])) files[name + '-' + cname + '.png'] = collage(panels, rect, zoom);
   }

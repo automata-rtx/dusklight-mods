@@ -85,7 +85,8 @@ const server = http.createServer((req, res) => {
   const lines = [];
   lines.push('options ' + JSON.stringify(opts));
   lines.push('error vs the 16x16 ground truth. Each cell: mean error (0-255) / % of pixels off by >8 / % off by >32. Lower is better.');
-  const cols = [['aliased', 'aliased'], ['smaa', 'luma'], ['both', 'luma+fixes'], ['csmaa', 'colour'], ['cboth', 'colour+fixes']];
+  const cols = opts.geo ? [['aliased', 'aliased'], ['smaa', 'luma'], ['both', '+normal+depth'], ['csmaa', '+normal'], ['cboth', '+depth']]
+    : [['aliased', 'aliased'], ['smaa', 'luma'], ['both', 'luma+fixes'], ['csmaa', 'colour'], ['cboth', 'colour+fixes']];
   lines.push('zone'.padEnd(34) + cols.map(([, l]) => l.padStart(19)).join(''));
   for (const m of r.metrics) {
     lines.push((m.scene + ' ' + m.zone).padEnd(34) + cols.map(([k]) => (m[k].mae.toFixed(2) + ' / ' + m[k].over8.toFixed(1) + ' / ' + m[k].over32.toFixed(1)).padStart(19)).join(''));
