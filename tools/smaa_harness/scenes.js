@@ -81,13 +81,39 @@ const wire = (a, b, sag, r, albedo) => {
     }, albedo };
 };
 // A sine wire in the plane z = zw (world units).
-const sineWire = (x0, y0, zw, amp, period, xa, xb, r, albedo) => ({
-  bc: [(xa + xb) / 2, y0, zw], br: (xb - xa) / 2 + amp + r + 1,
-  sdf: (x, y, z) => {
-    const k = 2 * Math.PI / period, f = y0 + amp * Math.sin(k * (x - x0)), s = Math.sqrt(1 + (amp * k * Math.cos(k * (x - x0))) ** 2);
-    const dxy = Math.abs(y - f) / s, ox = x < xa ? xa - x : x > xb ? x - xb : 0;
-    return Math.sqrt(dxy * dxy + (z - zw) ** 2 + ox * ox) - r;
-  }, albedo });
+// Near the curve the distance is found by Newton iteration on the nearest point (accurate, so the
+// normals are right). Farther away that search can land on a non-nearest point and overestimate,
+// which lets the ray marcher step through the surface; there a guaranteed lower bound is used
+// instead: every curve point (u, f(u)) is at least |y - f(x)| / sqrt(1 + maxSlope^2) away.
+const sineWire = (x0, y0, zw, amp, period, xa, xb, r, albedo) => {
+  const k = 2 * Math.PI / period, maxSlope = amp * k, lower = 1 / Math.sqrt(1 + maxSlope * maxSlope);
+  // The nearest point is unique within the minimum radius of curvature. The accurate search is used
+  // out to 0.9 of it (a tube's surface is well inside that) and fades into the lower bound by 2.0
+  // of it, so the field stays continuous.
+  const rho = 1 / (amp * k * k), g0 = 0.9 * rho, g1 = 2.0 * rho;
+  const f = (u) => y0 + amp * Math.sin(k * (u - x0)), fp = (u) => amp * k * Math.cos(k * (u - x0)), fpp = (u) => -amp * k * k * Math.sin(k * (u - x0));
+  return {
+    bc: [(xa + xb) / 2, y0, zw], br: (xb - xa) / 2 + amp + r + 1, step: 0.6,
+    sdf: (x, y, z) => {
+      let u = cl(x, xa, xb);
+      const gap = Math.abs(y - f(u));
+      let planar = gap * lower;
+      if (gap < g1) {
+        // Every candidate is a real curve point, so its distance is an upper bound on the true one;
+        // keep the smallest. The curvature term is floored: beyond the centre of curvature (below a
+        // crest) it goes negative and an unguarded Newton step runs away from the curve.
+        let exact = Math.hypot(u - x, f(u) - y);
+        for (let i = 0; i < 6; i++) {
+          const e = f(u) - y, g = (u - x) + e * fp(u), gp = Math.max(1 + fp(u) ** 2 + e * fpp(u), 0.25);
+          u = cl(u - g / gp, xa, xb);
+          exact = Math.min(exact, Math.hypot(u - x, f(u) - y));
+        }
+        const t = cl((gap - g0) / (g1 - g0), 0, 1), w = t * t * (3 - 2 * t);
+        planar = exact * (1 - w) + planar * w;
+      }
+      return Math.hypot(planar, z - zw) - r;
+    }, albedo };
+};
 
 // ---------------------------------------------------------------- ray tracer --------------
 const q10 = (v) => cl(Math.round((v * 0.5 + 0.5) * 1023), 0, 1023);
@@ -118,7 +144,7 @@ function trace(scene, sx, sy) {
       for (let it = 0; it < 400 && s < end; it++) {
         const d = pr.sdf(dx * s, dy * s, dz * s), pix = s * pixPerS;
         if (d < 0.001 * pix) { if (s < best) { best = s; hitPlane = null; hitPrim = pr; } break; }
-        s += d * 0.95;
+        s += d * (pr.step || 0.95);
       }
     }
     if (!isFinite(best)) return { sky: true, c: scene.sky(sx - 0.5, sy - 0.5), n: null, z: 0 };
@@ -142,22 +168,29 @@ const byte = (v) => Math.round(cl(v, 0, 1) * 255);
 // The game's frame: one sample per pixel, at the pixel centre. No antialiasing.
 function render(scene) {
   const colour = new Uint8Array(W * H * 4), nrm = new Uint32Array(W * H), depth = new Float32Array(W * H);
+  let backfacing = 0; // hits whose normal faces away from the camera: a sign the marcher tunnelled
   for (let py = 0; py < H; py++) for (let px = 0; px < W; px++) {
     const t = trace(scene, px + 0.5, py + 0.5), o = py * W + px;
     colour.set([byte(t.c[0]), byte(t.c[1]), byte(t.c[2]), 255], o * 4);
     if (t.sky) { nrm[o] = 0; depth[o] = 0; continue; }
+    { const rx = (px + 0.5 - scene.cx) / F, ry = -(py + 0.5 - scene.cy) / F, inv = 1 / Math.sqrt(rx * rx + ry * ry + 1);
+      if (t.n[0] * rx * inv + t.n[1] * ry * inv - t.n[2] * inv > 1e-3) backfacing++; }
     nrm[o] = (q10(t.n[0]) | (q10(t.n[1]) << 10) | (q10(t.n[2]) << 20) | (3 << 30)) >>> 0;
     depth[o] = NEAR / t.z; // reversed-Z: view-space distance along -Z, near = large
   }
-  return { colour, nrm, depth };
+  return { colour, nrm, depth, backfacing };
 }
 
 // Ground truth for antialiasing: each pixel is the plain average of an ss x ss regular grid of
 // samples inside it (a box filter over the pixel's area, in gamma space, which is the space the
 // game and SMAA blend in). Returns RGBA8 at the original resolution; ss = 1 equals render().
-function renderReference(scene, ss) {
-  const out = new Uint8Array(W * H * 4), n = ss * ss;
-  for (let py = 0; py < H; py++) for (let px = 0; px < W; px++) {
+// Optional region [x0, y0, x1, y1) renders only those pixels, into `into` if given (an earlier
+// full result to patch); every pixel is computed independently, so a patched region is identical
+// to the same region of a full render.
+function renderReference(scene, ss, region, into) {
+  const out = into || new Uint8Array(W * H * 4), n = ss * ss;
+  const [x0, y0, x1, y1] = region || [0, 0, W, H];
+  for (let py = y0; py < y1; py++) for (let px = x0; px < x1; px++) {
     let r = 0, g = 0, b = 0;
     for (let j = 0; j < ss; j++) for (let i = 0; i < ss; i++) {
       const c = trace(scene, px + (i + 0.5) / ss, py + (j + 0.5) / ss).c;
@@ -307,7 +340,7 @@ function visuals(r) {
   return { nv, dv, zmin, zmax };
 }
 
-module.exports = { W, H, NEAR, sceneA, sceneB, render, renderReference, visuals, png, zoomed };
+module.exports = { W, H, NEAR, sceneA, sceneB, render, renderReference, visuals, png, zoomed, sineWire, trace };
 
 if (require.main === module) {
   const out = process.argv[2];
@@ -317,6 +350,7 @@ if (require.main === module) {
     const t0 = Date.now(), r = render(mk()), v = visuals(r);
     for (const [kind, data] of [['colour', r.colour], ['normals', v.nv], ['depth', v.dv]]) fs.writeFileSync(path.join(out, name + '-' + kind + '.png'), png(W * 2, H * 2, zoomed(data, 2)));
     let sky = 0; for (let i = 0; i < W * H; i++) if (!r.depth[i]) sky++;
-    console.log(name, (Date.now() - t0) + 'ms', 'sky ' + (100 * sky / (W * H)).toFixed(1) + '%', 'view-z ' + v.zmin.toFixed(0) + '..' + v.zmax.toFixed(0));
+    console.log(name, (Date.now() - t0) + 'ms', 'sky ' + (100 * sky / (W * H)).toFixed(1) + '%', 'view-z ' + v.zmin.toFixed(0) + '..' + v.zmax.toFixed(0),
+      'back-facing hits: ' + r.backfacing);
   }
 }
