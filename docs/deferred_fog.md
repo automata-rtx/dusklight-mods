@@ -50,10 +50,12 @@ defaults are the second argument of the `register_bool` / `register_int` calls i
 
 **Diagnostics.** The Status line, the debug views and the diagnostic log lines below are in the
 code but not in the released UI: `kShowDiagnostics` in `mod.cpp` is `false`, so their options
-(`fogDebug`, `fogLogConfigs`) are not registered and their controls are not shown. Set it to `true`
-and rebuild to get a Status line in the pane and an **Open Fog Diagnostics** button, whose window
-holds the **Debug View** selector (`fogDebug`, 0 off, 1 Fog Factor, 2 Config IDs, 3 Replay
-Coverage) and **Log Diagnostics** (`fogLogConfigs`). Both builds compile from the same source.
+(`fogDebug`, `fogLogConfigs`, `fogDiagInPlace`) are not registered and their controls are not
+shown. Set it to `true` and rebuild to get a Status line in the pane and an **Open Fog
+Diagnostics** button, whose window holds the **Debug View** selector (`fogDebug`, 0 off, 1 Fog
+Factor, 2 Config IDs, 3 Replay Coverage), **Log Diagnostics** (`fogLogConfigs`) and **Draw
+See-Through Layers In Place** (`fogDiagInPlace`: hold nothing back, so a held-back layer can be
+compared with the game's in-place draw). Both builds compile from the same source.
 
 ### Status line (diagnostics)
 
@@ -122,6 +124,9 @@ With Log Diagnostics on (`kShowDiagnostics` builds only, `diagnostic_logging`):
 - `per-pixel replay on: ...` and `per-pixel replay off` when frames start or stop deferring fog
   (the replay runs in every such frame).
 - The configuration table when it changes.
+- `see-through layers held back this frame: N` when the held-back set changes, then one line per
+  layer: material name, PE block type, blend mode and factors, Z compare and update, alpha compare
+  ID and the fog it carries (`log_held_back_layers`).
 
 ## How it works
 
@@ -462,7 +467,9 @@ The tools below need a diagnostics build (`kShowDiagnostics = true`; see [Option
 3. **Config IDs**: which configuration each pixel resolves to.
 4. **Replay Coverage**: per pixel, whether the fog was measured (green), computed from depth with
    the draw's configuration (cyan) or with the fallback (blue).
-5. **Log Diagnostics**: the configurations themselves.
+5. **Log Diagnostics**: the configurations themselves, and each held-back see-through layer.
+6. **Draw See-Through Layers In Place**: if the difference disappears, a held-back layer is the
+   cause; the held-back log names it. This is how the `MA15` sand was found.
 
 | Reading | Meaning |
 | :-- | :-- |
