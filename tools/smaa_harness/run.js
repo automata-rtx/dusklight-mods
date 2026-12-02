@@ -59,12 +59,16 @@ const server = http.createServer((req, res) => {
   for (const [name, url] of Object.entries(r.files)) fs.writeFileSync(path.join(outDir, name), Buffer.from(url.split(',')[1], 'base64'));
   if (r.errors.length) console.log('GPU errors:', r.errors);
   console.log('options', JSON.stringify(opts));
-  console.log('error vs the 16x16 ground truth. Each cell: mean error (0-255) / % of pixels off by >8 / % off by >32. Lower is better.');
+  const lines = [];
+  lines.push('options ' + JSON.stringify(opts));
+  lines.push('error vs the 16x16 ground truth. Each cell: mean error (0-255) / % of pixels off by >8 / % off by >32. Lower is better.');
   const cols = [['aliased', 'aliased'], ['smaa', 'SMAA'], ['geo', 'SMAA+geo'], ['colour', 'colour'], ['union', 'luma+col']];
-  console.log('zone'.padEnd(34) + cols.map(([, l]) => l.padStart(19)).join(''));
+  lines.push('zone'.padEnd(34) + cols.map(([, l]) => l.padStart(19)).join(''));
   for (const m of r.metrics) {
-    console.log((m.scene + ' ' + m.zone).padEnd(34) + cols.map(([k]) => (m[k].mae.toFixed(2) + ' / ' + m[k].over8.toFixed(1) + ' / ' + m[k].over32.toFixed(1)).padStart(19)).join(''));
+    lines.push((m.scene + ' ' + m.zone).padEnd(34) + cols.map(([k]) => (m[k].mae.toFixed(2) + ' / ' + m[k].over8.toFixed(1) + ' / ' + m[k].over32.toFixed(1)).padStart(19)).join(''));
   }
+  console.log(lines.join('\n'));
+  fs.writeFileSync(path.join(outDir, 'scores.txt'), lines.join('\n') + '\n');
   await browser.close();
   server.close();
 })();
