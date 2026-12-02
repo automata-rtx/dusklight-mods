@@ -1,4 +1,5 @@
-// SMAA: subpixel morphological antialiasing (SMAA 1x, orthogonal patterns only).
+// SMAA: subpixel morphological antialiasing (SMAA 1x, orthogonal patterns plus a simplified
+// diagonal blend).
 //
 // Runs once per frame at GFX_STAGE_SCENE_AFTER_OPAQUE, before the game's translucency and bloom,
 // so those effects work on antialiased geometry. Three passes:
@@ -53,6 +54,8 @@ namespace {
 ConfigVarHandle g_cvarEnabled = 0;
 ConfigVarHandle g_cvarEdgeThreshold = 0;
 ConfigVarHandle g_cvarUseNormalEdges = 0;
+ConfigVarHandle g_cvarThinLines = 0;
+ConfigVarHandle g_cvarDiagonals = 0;
 ConfigVarHandle g_cvarNormalThreshold = 0;
 ConfigVarHandle g_cvarDepthThreshold = 0;
 ConfigVarHandle g_cvarMaxSearchSteps = 0;
@@ -129,7 +132,7 @@ struct SmaaUniforms {
     float local_contrast_factor; // 1.0..4.0
     float blend_strength;        // weight multiplier, 0..1.5
     float corner_rounding;       // reserved: always 0, read by no shader
-    uint32_t flags;              // bit 0 = geometric (normal/depth) edges enabled
+    uint32_t flags;              // bit 0 geometric edges, bit 1 thin-line handling, bit 2 diagonals
     uint32_t debug_view;         // 0 off, 1 edges, 2 blend weights
     float _pad0;
     float _pad1;
@@ -548,7 +551,8 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     uniforms.local_contrast_factor = scaled(g_cvarLocalContrast, 200, 100, 400, 0.01f);
     uniforms.blend_strength = scaled(g_cvarBlendStrength, 100, 0, 150, 0.01f);
     uniforms.corner_rounding = 0.0f; // reserved; corner rounding is not implemented
-    uniforms.flags = useNormalEdges ? 1u : 0u;
+    uniforms.flags = (useNormalEdges ? 1u : 0u) | (get_bool_option(g_cvarThinLines, true) ? 2u : 0u) |
+                     (get_bool_option(g_cvarDiagonals, true) ? 4u : 0u);
     const uint32_t debugMode =
         static_cast<uint32_t>(std::clamp<int64_t>(get_int_option(g_cvarDebugView, 0), 0, 2));
     uniforms.debug_view = debugMode;
@@ -646,6 +650,13 @@ ModResult build_controls_tab(
         "doubled edges inside high-contrast texture). Higher suppresses less. 200% is the SMAA "
         "default.",
         100, 400, 10, "%");
+    add_toggle(left, "Thin Line Handling", g_cvarThinLines,
+        "Treats the two edges of a 1-2 pixel line (wires, fences, rods, grass) as one line instead "
+        "of two separate steps, so the line keeps its brightness. Without it thin lines come out "
+        "dimmer and broken. Turn it off if fine detail looks washed out.");
+    add_toggle(left, "Diagonal Edges", g_cvarDiagonals,
+        "Blends staircase edges near 45 degrees, which the horizontal and vertical search leaves "
+        "alone. The blend is a fixed small amount, so it softens diagonals without being exact.");
     add_toggle(left, "Geometric Edges", g_cvarUseNormalEdges,
         "Also detect edges from the game's own surface normals and the depth buffer. Catches "
         "silhouettes and creases where two flat-shaded surfaces have similar brightness. No effect "
@@ -758,7 +769,9 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     }
 
     if (register_bool_option("effectEnabled", true, g_cvarEnabled, error) != MOD_OK ||
-        register_bool_option("useNormalEdges", true, g_cvarUseNormalEdges, error) != MOD_OK) {
+        register_bool_option("useNormalEdges", true, g_cvarUseNormalEdges, error) != MOD_OK ||
+        register_bool_option("thinLineHandling", true, g_cvarThinLines, error) != MOD_OK ||
+        register_bool_option("diagonalEdges", true, g_cvarDiagonals, error) != MOD_OK) {
         return MOD_ERROR;
     }
     const struct {
@@ -881,6 +894,7 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
     }
 
     g_cvarEnabled = g_cvarEdgeThreshold = g_cvarUseNormalEdges = g_cvarNormalThreshold = 0;
+    g_cvarThinLines = g_cvarDiagonals = 0;
     g_cvarDepthThreshold = g_cvarMaxSearchSteps = g_cvarBlendStrength = g_cvarLocalContrast = 0;
     g_cvarDebugView = 0;
     g_computeType = g_drawType = 0;

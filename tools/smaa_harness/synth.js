@@ -13,15 +13,17 @@ const inShape = (row, tanA, u, v) => {
   const d = (v - tanA * u) / Math.sqrt(1 + tanA * tanA); // signed distance, + = below/right of the line
   switch (row) { case 0: return d >= 0; case 1: return d <= 0; case 2: return Math.abs(d) <= 0.5; default: return Math.abs(d) <= 1; }
 };
-function build() {
+function build(phase) {
+  phase = phase || 0; // sub-pixel shift of every shape, so diagonal staircases are tested at several phases
   const colour = new Uint8Array(W * H * 4), truth = new Uint8Array(W * H * 4);
   const sample = (x, y) => {
+    // (v is shifted by phase below)
     const col = Math.floor(x / PW), row = Math.floor(y / PH);
     if (col < 0 || col >= 8 || row < 0 || row >= 8) return BG;
     const px = x - col * PW, py = y - row * PH;
     if (px < MARGIN || px > PW - MARGIN || py < MARGIN || py > PH - MARGIN) return BG;
     const vertical = row >= 4, pat = row % 4, t = Math.tan(SLOPES[col] * Math.PI / 180);
-    const u = vertical ? py - PH / 2 : px - PW / 2, v = vertical ? px - PW / 2 : py - PH / 2;
+    const u = vertical ? py - PH / 2 : px - PW / 2, v = (vertical ? px - PW / 2 : py - PH / 2) - phase;
     return inShape(pat, t, u, v) ? FG : BG;
   };
   const u8 = (v) => Math.round(Math.min(1, Math.max(0, v)) * 255);

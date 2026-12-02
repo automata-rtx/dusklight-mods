@@ -14,10 +14,12 @@ It cannot say how SMAA looks in Dusklight. It says how the shaders behave on kno
 | The two test scenes | `scenes.js` | **Done and approved.** Ray-traced from 3D shapes |
 | Ground truth | `scenes.js` `renderReference`, `reference.js` | **Done.** 16x16 samples per pixel |
 | Rendered data | `testdata/` | Committed (see below) |
-| Running SMAA on the scenes and scoring it | `page.html`, `run.js` | **Not done.** Both still use an older, superseded panel scene. They need rewiring to take the scenes' colour, normal and depth, and to score against the ground truth |
+| Running SMAA on the scenes and scoring it | `page.html`, `run.js` | **Done.** Runs the mod's real shaders, scores per zone, writes collages |
+| Synthetic edge patterns with an exact truth | `synth.js` (`run.js synth=1`) | Done. Diagnosis tool: step edges, 1px and 2px lines at 8 angles and 4 sub-pixel phases |
+| Publishing a results folder as a private page | `page_from_results.js` | Done. Results stay out of the repo |
 
-The previous panel scene's results (for example "thin curves get paler", "diagonals stay stepped")
-came from that old scene. Treat them as hypotheses to re-test on these scenes, not as findings.
+`run.js` options: `flags` are set per variant in `page.html` (bit 0 geometric edges, bit 1 thin-line handling,
+bit 2 diagonals); `dump=1` writes raw RGBA, edge and blend-weight buffers; `synth=1` uses `synth.js`.
 
 ## The scenes
 
@@ -96,8 +98,7 @@ WebGPU in headless Chromium needs these flags (already in `run.js`): `--enable-u
 
 ## Next step
 
-Rewire `page.html` and `run.js` to take each scene's colour, normal and depth from `scenes.js`, run
-the three SMAA passes with geometric edges off and on, and score the output against
-`testdata/ground-truth/` (mean absolute error, and counts of pixels off by more than 8 levels),
-per scene. Save the edge and weight debug views. Then use the numbers to find where SMAA falls
-short before changing the mod.
+The thin-line and diagonal changes are in the mod (options `thinLineHandling`, `diagonalEdges`). Still open: a
+parameter sweep (thresholds, local contrast, blend strength, search steps) on the new shaders; why geometric
+edges score worse than luma alone; an in-game screenshot comparison with real textures, which these scenes cannot
+measure.

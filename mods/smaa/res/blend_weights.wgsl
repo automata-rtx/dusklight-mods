@@ -9,8 +9,10 @@
 // entry each, so sparse edges run in fully occupied warps. Pixels without an edge are never
 // processed; pass 1 already zeroed their weights.
 //
-// Orthogonal patterns only: there is no diagonal search or corner rounding, so edges at or near
-// 45 degrees get little or no blending. The search is linear and the coverage analytic, so there
+// Orthogonal patterns, plus a fixed blend for 45 degree staircases (flags bit 2); there is no real
+// diagonal search or corner rounding. Thin lines are handled by making runs polarity aware (flags
+// bit 1): without it the two edges of a 1px line join into one run and the line loses brightness.
+// The search is linear and the coverage analytic, so there
 // are no SearchTex/AreaTex lookup textures. The run-end test also differs from reference SMAA; see
 // end_sign_h.
 //
@@ -53,15 +55,43 @@ fn load_edges(p: vec2i, dims: vec2u) -> vec2f {
     return textureLoad(edges_tex, c, 0i).xy;
 }
 
+// flags bit 1: thin-line handling. Edge runs stop where the bright side of the boundary flips, so the
+// two edges of a 1px line (which join end to end in one row of edge flags) are separate runs.
+const FLAG_THIN_LINES = 2u;
+// flags bit 2: staircase edges (runs of one pixel whose ends step opposite ways) get a fixed blend.
+const FLAG_DIAGONALS = 4u;
+// Blend for each pixel on either side of a one-pixel staircase step. A 45 degree edge crosses a row
+// of pixels anywhere from 0 to half covered; averaged over every sub-pixel position, the pixel on
+// each side is 1/6 covered by the other side.
+const DIAGONAL_BLEND = 0.1667;
+
+// The bright side of the edge channel `chan` at p: 1 brighter than the pixel across the edge, 0 darker,
+// 0.5 unknown (matches either).
+fn load_polarity(p: vec2i, chan: i32, dims: vec2u) -> f32 {
+    let c = clamp(p, vec2i(0i), vec2i(dims) - vec2i(1i));
+    let t = textureLoad(edges_tex, c, 0i);
+    return select(t.z, t.w, chan == 1);
+}
+
+fn same_polarity(a: f32, b: f32) -> bool {
+    return abs(a - b) < 0.75;
+}
+
 // Walk from p in direction `dstep` while the edge channel `chan` continues (0 = left edges, a
 // vertical run; 1 = top edges, a horizontal run). Returns how many pixels past p the run extends,
 // capped at max_steps. Coordinates clamp at the screen border.
 fn search_run(p: vec2i, dstep: vec2i, chan: i32, dims: vec2u, max_steps: i32) -> i32 {
+    let thin = (uniforms.flags & FLAG_THIN_LINES) != 0u;
+    let pol0 = load_polarity(p, chan, dims);
     var d = 0;
     for (var i = 1; i <= max_steps; i = i + 1) {
-        let e = load_edges(p + dstep * i, dims);
+        let q = p + dstep * i;
+        let e = load_edges(q, dims);
         let cont = select(e.x, e.y, chan == 1);
         if (cont < 0.5) {
+            break;
+        }
+        if (thin && !same_polarity(load_polarity(q, chan, dims), pol0)) {
             break;
         }
         d = i;
@@ -75,8 +105,12 @@ fn search_run(p: vec2i, dstep: vec2i, chan: i32, dims: vec2u, max_steps: i32) ->
 // SMAA classifies the end from the crossing, perpendicular edges instead; this is a simplification.
 fn end_sign_h(p: vec2i, dir: i32, d: i32, dims: vec2u) -> f32 {
     let beyond = p + vec2i(dir * (d + 1), 0i);
-    if (load_edges(beyond + vec2i(0i, -1i), dims).y > 0.5) { return 1.0; }
-    if (load_edges(beyond + vec2i(0i, 1i), dims).y > 0.5) { return -1.0; }
+    let thin = (uniforms.flags & FLAG_THIN_LINES) != 0u;
+    let pol0 = load_polarity(p, 1i, dims);
+    let up = beyond + vec2i(0i, -1i);
+    let down = beyond + vec2i(0i, 1i);
+    if (load_edges(up, dims).y > 0.5 && (!thin || same_polarity(load_polarity(up, 1i, dims), pol0))) { return 1.0; }
+    if (load_edges(down, dims).y > 0.5 && (!thin || same_polarity(load_polarity(down, 1i, dims), pol0))) { return -1.0; }
     return 0.0;
 }
 
@@ -85,8 +119,12 @@ fn end_sign_h(p: vec2i, dir: i32, d: i32, dims: vec2u) -> f32 {
 // column right, 0 if neither.
 fn end_sign_v(p: vec2i, dir: i32, d: i32, dims: vec2u) -> f32 {
     let beyond = p + vec2i(0i, dir * (d + 1));
-    if (load_edges(beyond + vec2i(-1i, 0i), dims).x > 0.5) { return 1.0; }
-    if (load_edges(beyond + vec2i(1i, 0i), dims).x > 0.5) { return -1.0; }
+    let thin = (uniforms.flags & FLAG_THIN_LINES) != 0u;
+    let pol0 = load_polarity(p, 0i, dims);
+    let left = beyond + vec2i(-1i, 0i);
+    let right = beyond + vec2i(1i, 0i);
+    if (load_edges(left, dims).x > 0.5 && (!thin || same_polarity(load_polarity(left, 0i, dims), pol0))) { return 1.0; }
+    if (load_edges(right, dims).x > 0.5 && (!thin || same_polarity(load_polarity(right, 0i, dims), pol0))) { return -1.0; }
     return 0.0;
 }
 
@@ -94,6 +132,7 @@ fn compute_weights(pos: vec2i, dims: vec2u) -> vec4f {
     let e = load_edges(pos, dims);
     let max_steps = max(i32(uniforms.max_search_steps), 1i);
     var weights = vec4f(0.0);
+    let diagonals = (uniforms.flags & FLAG_DIAGONALS) != 0u;
 
     // Horizontal edge on the top boundary -> blend vertically.
     if (e.y > 0.5) {
@@ -109,6 +148,10 @@ fn compute_weights(pos: vec2i, dims: vec2u) -> vec4f {
         let h = mix(0.5 * signL, 0.5 * signR, t);
         weights.r = max(-h, 0.0); // line lies inside this pixel -> pull from above
         weights.g = max(h, 0.0);  // line lies inside the pixel above -> it pulls from this one
+        if (diagonals && dL + dR == 0i && signL * signR < 0.0) {
+            weights.r = DIAGONAL_BLEND;
+            weights.g = DIAGONAL_BLEND;
+        }
     }
 
     // Vertical edge on the left boundary -> blend horizontally.
@@ -122,6 +165,10 @@ fn compute_weights(pos: vec2i, dims: vec2u) -> vec4f {
         let h = mix(0.5 * signU, 0.5 * signD, t); // + = into the pixel to the left
         weights.b = max(-h, 0.0); // pull from the left
         weights.a = max(h, 0.0);  // the left pixel pulls from this one
+        if (diagonals && dU + dD == 0i && signU * signD < 0.0) {
+            weights.b = DIAGONAL_BLEND;
+            weights.a = DIAGONAL_BLEND;
+        }
     }
 
     // |h| <= 0.5, so each weight is at most 0.5 * blend_strength.

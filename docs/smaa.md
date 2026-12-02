@@ -162,6 +162,8 @@ read every frame into the uniform block, so changes apply live. Integer options 
 | `edgeThreshold` | Luma Threshold | 20 | 5–20 (×0.01) | Minimum luma step that counts as an edge. Lower catches more edges and can blur texture detail. The default is the top of the range and double the SMAA reference (10), which treated ordinary texture detail in TP's flat art as edges; geometric edges cover the silhouettes a lower threshold was catching |
 | `localContrast` | Local Contrast | 200 | 100–400 (×0.01) | Drop an edge when a neighbouring edge is more than this many times stronger. Higher suppresses less. Reference SMAA uses 2.0 |
 | `useNormalEdges` | Geometric Edges | on | | Add the normal/depth detector to the luma one |
+| `thinLineHandling` | Thin Line Handling | on | | Keep 1-2 pixel lines from fading (`flags` bit 1). Off restores the earlier behaviour |
+| `diagonalEdges` | Diagonal Edges | on | | Blend 45° staircases by a fixed 1/6 (`flags` bit 2) |
 | `normalThreshold` | Normal Threshold | 5 | 2–50 (×0.01) | Edge if `1 - dot(n0, n1)` is at least this. 2% ≈ 11.5°, 5% ≈ 18°, 10% ≈ 26° |
 | `depthThreshold` | Depth Threshold | 20 | 1–200 (×0.001) | Edge if the relative raw-depth step is at least this. Lower catches more distant silhouettes |
 | `maxSearchSteps` | Max Search Steps | 16 | 4–32 | Pixels searched in each direction along an edge. Higher handles longer near-horizontal/vertical edges and costs more per edge pixel |
@@ -186,10 +188,20 @@ channel at 100% strength, so it looks dim.
   matrix and motion vectors. The camera service cannot offset the projection matrix and there is no
   velocity buffer, so they are out of reach for a service-only mod. 1x smooths static edges well;
   it does not stabilise shimmer on moving foliage.
-- **Orthogonal patterns only.** Diagonal search and corner rounding are not implemented. Shallow
-  edges (long horizontal or vertical runs) are handled well, but edges at or near 45° get little or
-  no blending: a staircase of 1-pixel runs with opposite end steps yields a zero weight. The
-  `corner_rounding` uniform field is reserved and always 0.
+- **Orthogonal patterns, plus a fixed diagonal blend.** There is no diagonal search and no corner
+  rounding. Shallow edges (long horizontal or vertical runs) are handled well. A staircase of
+  1-pixel runs with opposite end steps (an edge near 45°) would get a zero weight, so with **Diagonal
+  Edges** on each pixel either side of such a step is blended 1/6 toward the other side, which is
+  the average over every sub-pixel position of the edge. That cuts the error on 45° edges by about a
+  quarter, not to the level of the reference's diagonal patterns. The `corner_rounding` uniform
+  field is reserved and always 0.
+- **Thin lines.** The two edges of a 1px line sit one row apart, and the lower edge of one step
+  joins the upper edge of the next in a single row of edge flags. Run search treats that row as one
+  run, models a line that does not exist, and the line fades. With **Thin Line Handling** on, pass 1
+  also stores which side of each edge is brighter (`edges.z` left, `edges.w` top) and pass 2 stops a
+  run, and an end-step probe, where that flips. In the test harness (`tools/smaa_harness`) that took
+  1px lines from 2.6 to 1.5 mean error (0-255) against ground truth and fixed white rods on black
+  coming out worse than the unsmoothed image.
 - **Coverage is analytic, not table-driven.** It is in the SMAA family but not bit-identical to the
   reference. In particular:
   - end detection looks for the same kind of edge one row/column over, where reference SMAA tests
@@ -222,7 +234,7 @@ Log lines (the game console, prefixed with the mod id):
 
 ## Known issues
 
-- Edges at or near 45° get little or no smoothing (see Scope above).
+- Edges at or near 45° are only blended by a fixed amount (see Scope above), not accurately.
 - Unticking **Geometric Edges** still requests the normal and depth snapshots every frame, so it
   saves shader work but not the copies.
 - The `no scene normals` log line is also used when only the depth snapshot is missing.

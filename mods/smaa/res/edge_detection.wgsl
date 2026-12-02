@@ -44,6 +44,8 @@ struct Uniforms {
 @group(0) @binding(5) var depth_tex: texture_2d<f32>;
 
 const LUMA = vec3f(0.2126, 0.7152, 0.0722);
+// Luma steps smaller than this carry no usable bright/dark side (see the polarity written at the end).
+const POLARITY_MIN_STEP = 0.02;
 
 fn clamp_coord(p: vec2i, dims: vec2u) -> vec2i {
     return clamp(p, vec2i(0i), vec2i(dims) - vec2i(1i));
@@ -129,5 +131,12 @@ fn edge_detection(@builtin(global_invocation_id) gid: vec3u) {
         edges = max(edges, geo_edges);
     }
 
-    textureStore(edges_out, p, vec4f(edges, 0.0, 0.0));
+    // Which side of each boundary is brighter, for the blend-weight pass's thin-line handling
+    // (flags bit 1): 1 = this pixel is brighter than its left (.z) or top (.w) neighbour, 0 = darker,
+    // 0.5 = no clear luma step (geometric edges), which matches either side. Written even where there
+    // is no edge; pass 2 only reads it on edge pixels.
+    let signed_lt = vec2f(L - Lleft, L - Ltop);
+    let polarity = select(select(vec2f(0.0), vec2f(1.0), signed_lt > vec2f(0.0)), vec2f(0.5), abs(signed_lt) < vec2f(POLARITY_MIN_STEP));
+
+    textureStore(edges_out, p, vec4f(edges, polarity));
 }

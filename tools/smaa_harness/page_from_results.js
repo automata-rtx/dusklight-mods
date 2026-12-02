@@ -2,11 +2,11 @@
 // scores.txt), for publishing as a private artifact. The PNGs are embedded byte-for-byte as data
 // URIs, so a phone browser shows exact pixels. Nothing is written into the repo.
 //
-//   node tools/smaa_harness/page_from_results.js <results-dir> <out.html> "<page title>"
+//   node tools/smaa_harness/page_from_results.js <results-dir> <out.html> "<page title>" ["<intro>"]
 const fs = require('fs');
 const path = require('path');
-const [dir, out, title] = process.argv.slice(2);
-if (!dir || !out || !title) { console.error('usage: page_from_results.js <results-dir> <out.html> <title>'); process.exit(2); }
+const [dir, out, title, intro] = process.argv.slice(2);
+if (!dir || !out || !title) { console.error('usage: page_from_results.js <results-dir> <out.html> <title> [intro text]'); process.exit(2); }
 const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
 const pngs = fs.readdirSync(dir).filter((f) => f.endsWith('.png')).sort((a, b) => (a.includes('full') ? -1 : 0) - (b.includes('full') ? -1 : 0) || a.localeCompare(b));
 const scores = fs.existsSync(path.join(dir, 'scores.txt')) ? fs.readFileSync(path.join(dir, 'scores.txt'), 'utf8') : '';
@@ -31,7 +31,7 @@ pre { margin: 0; padding: 12px; overflow-x: auto; font: 12px/1.45 var(--mono); b
 </style>
 <main>
 <h1>${esc(title)}</h1>
-<p>Lossless PNGs at native size. Swipe sideways inside an image to see all of it. Collage layout: aliased and ground truth on top, SMAA and SMAA with geometric edges in the middle, then colour edges and luma plus strict colour edges.</p>
+<p>Lossless PNGs at native size. Swipe sideways inside an image to see all of it.${intro ? ' ' + esc(intro) : ''}</p>
 ${scores ? '<pre>' + esc(scores) + '</pre>' : ''}
 ${figs}
 </main>

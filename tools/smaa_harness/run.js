@@ -3,7 +3,7 @@
 //
 //   NODE_PATH=$(npm root -g) node tools/smaa_harness/run.js <out-dir> [key=value ...] [crop=Scene:name:x,y,w,h,zoom ...]
 //
-// Every collage is 2 columns, 3 rows: aliased | ground truth, SMAA | SMAA + geometric, colour edges | luma + strict colour edges.
+// Every collage is 2 columns, 3 rows: aliased | ground truth, SMAA now | + thin-line fix, + diagonals only | + both.
 // Serves the repo root from a throwaway local server (the page needs a secure context, which
 // localhost is, and fetches the real shaders from mods/smaa/res), then shuts it down.
 // Options default to SMAA's reference values: threshold=0.10 localContrast=2.0 maxSteps=16, and
@@ -41,8 +41,11 @@ const server = http.createServer((req, res) => {
   let synthZones = null;
   if (opts.synth) {
     // Synthetic edge patterns with an exact truth (see synth.js), instead of the two scenes.
-    const sy = synth.build(); synthZones = sy.zones;
-    data.S = { colour: b64(sy.colour), nrm: b64(sy.nrm), depth: b64(sy.depth), truth: b64(sy.truth) };
+    // Four sub-pixel phases (S0..S3); their rows are averaged into one "S" table below.
+    for (const [i, ph] of [0, 0.25, 0.5, 0.75].entries()) {
+      const sy = synth.build(ph); synthZones = sy.zones;
+      data['S' + i] = { colour: b64(sy.colour), nrm: b64(sy.nrm), depth: b64(sy.depth), truth: b64(sy.truth) };
+    }
   }
   if (!opts.synth) for (const [name, mk] of [['A', sceneA], ['B', sceneB]]) {
     const r = render(mk());
@@ -62,7 +65,7 @@ const server = http.createServer((req, res) => {
     // Approximate horizontal bands: sky/hills/tree top, house/fence/grass band, receding ground.
     B: [['top (sky, hills, wires)', [0, 0, 512, 165]], ['middle (house, fence, grass)', [0, 165, 512, 265]], ['bottom (ground, path)', [0, 265, 512, 384]]],
   };
-  if (synthZones) zones.S = synthZones;
+  if (synthZones) for (const k of Object.keys(data)) zones[k] = synthZones;
   const r = await page.evaluate(([d, o, c, z]) => window.run(d, o, c, z), [data, opts, crops, zones]);
   for (const [name, url] of Object.entries(r.files)) {
     if (name.endsWith('.raw')) { for (const [k, v] of Object.entries(url)) fs.writeFileSync(path.join(outDir, name.replace('.raw', '') + '-' + k + '.rgba'), Buffer.from(v, 'base64')); }
@@ -70,10 +73,19 @@ const server = http.createServer((req, res) => {
   }
   if (r.errors.length) console.log('GPU errors:', r.errors);
   console.log('options', JSON.stringify(opts));
+  if (synthZones) { // average the phases
+    const agg = new Map();
+    for (const m of r.metrics) {
+      const a = agg.get(m.zone) || { scene: 'S', zone: m.zone, n: 0 };
+      for (const k of Object.keys(m)) if (m[k] && typeof m[k] === 'object') { a[k] = a[k] || { mae: 0, over8: 0, over32: 0 }; for (const f of ['mae', 'over8', 'over32']) a[k][f] += m[k][f]; }
+      a.n++; agg.set(m.zone, a);
+    }
+    r.metrics = [...agg.values()].map((a) => { for (const k of Object.keys(a)) if (a[k] && typeof a[k] === 'object') for (const f of ['mae', 'over8', 'over32']) a[k][f] /= a.n; return a; });
+  }
   const lines = [];
   lines.push('options ' + JSON.stringify(opts));
   lines.push('error vs the 16x16 ground truth. Each cell: mean error (0-255) / % of pixels off by >8 / % off by >32. Lower is better.');
-  const cols = [['aliased', 'aliased'], ['smaa', 'SMAA'], ['geo', 'SMAA+geo'], ['colour', 'colour'], ['union', 'luma+col']];
+  const cols = [['aliased', 'aliased'], ['smaa', 'now'], ['thin', '+thin'], ['diag', '+diag'], ['both', '+both'], ['geo', 'geo'], ['bothgeo', 'both+geo']];
   lines.push('zone'.padEnd(34) + cols.map(([, l]) => l.padStart(19)).join(''));
   for (const m of r.metrics) {
     lines.push((m.scene + ' ' + m.zone).padEnd(34) + cols.map(([k]) => (m[k].mae.toFixed(2) + ' / ' + m[k].over8.toFixed(1) + ' / ' + m[k].over32.toFixed(1)).padStart(19)).join(''));
