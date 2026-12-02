@@ -117,6 +117,7 @@ ConfigVarHandle g_cvarSkipUnfogged = 0;   // fogSkipUnfogged, default on
 ConfigVarHandle g_cvarExceptions = 0;     // fogExceptions, default on
 ConfigVarHandle g_cvarDebugView = 0;      // fogDebug, default 0 (kShowDiagnostics only)
 ConfigVarHandle g_cvarLogConfigs = 0;     // fogLogConfigs, default off (kShowDiagnostics only)
+ConfigVarHandle g_cvarDiagInPlace = 0;    // fogDiagInPlace, default off (kShowDiagnostics only)
 
 int64_t get_int_option(ConfigVarHandle handle, int64_t fallback) {
     int64_t value = fallback;
@@ -409,6 +410,7 @@ bool g_scopeActive = false;      // SCENE_BEGIN .. SCENE_AFTER_OPAQUE: capturing
 bool g_quadArmed = false;        // SCENE_AFTER_OPAQUE .. dComIfGd_drawXluListBG
 bool g_replayActive = false;     // replay_config_ids is re-drawing the opaque lists
 bool g_skipUnfogged = false;     // fogSkipUnfogged, read once per frame
+bool g_diagInPlace = false;      // fogDiagInPlace, read once per frame: hold nothing back
 uint32_t g_debugView = 0;        // fogDebug, read once per frame: 0 off, 1..3 the debug views
 bool g_sensesExempt = false;
 bool g_wasSensesExempt = false;
@@ -1033,14 +1035,18 @@ bool was_held_back(const J3DMatPacket* packet) {
 // not set itself, not what the terrain draw before it left. GX light 1 is one: terrain materials
 // get their own lights in slots 0 and 2-7 (setLightTevColorType_MAJI_sub), and every room, map
 // unit and grass draw reloads slot 1 with its own room and light ratio (dKy_GlobalLight_set).
-bool is_terrain_overlay(J3DMatPacket* packet) {
+// The packet's material name from its model's name table, or null.
+const char* packet_material_name(J3DMatPacket* packet) {
     J3DMaterial* material = packet->getMaterial();
     J3DShapePacket* shape = packet->getShapePacket();
     J3DModel* model = shape != nullptr ? shape->getModel() : nullptr;
     J3DModelData* data = model != nullptr ? model->getModelData() : nullptr;
     JUTNameTab* names = data != nullptr ? data->getMaterialName() : nullptr;
-    const char* name =
-        names != nullptr && material != nullptr ? names->getName(material->getIndex()) : nullptr;
+    return names != nullptr && material != nullptr ? names->getName(material->getIndex()) : nullptr;
+}
+
+bool is_terrain_overlay(J3DMatPacket* packet) {
+    const char* name = packet_material_name(packet);
     if (name == nullptr || std::strlen(name) < 7) {
         return false;
     }
@@ -1059,7 +1065,7 @@ bool is_terrain_overlay(J3DMatPacket* packet) {
 // behind them get.
 HookAction on_mat_packet_draw_pre(ModContext*, void* args, void*, void*) {
     g_stampedInPacket = false;
-    if (g_drawingHeldBack || (!g_scopeActive && !g_replayActive)) {
+    if (g_drawingHeldBack || (!g_scopeActive && !g_replayActive) || g_diagInPlace) {
         return HOOK_CONTINUE;
     }
     auto* packet = mods::arg<J3DMatPacket*>(args, 0);
@@ -1481,6 +1487,68 @@ void log_fog_configs() {
     }
 }
 
+// Diagnostic: the held-back layers, logged when the set changes. One line each: material name, PE
+// block type, blend, Z mode, alpha test and fog.
+uintptr_t g_lastHeldBackSignature = 0;
+
+void log_held_back_layers() {
+    if (!diagnostic_logging()) {
+        g_lastHeldBackSignature = 0;
+        return;
+    }
+    uintptr_t signature = g_heldBackCount + 1;
+    for (uint32_t i = 0; i < g_heldBackCount; ++i) {
+        signature = signature * 31 + reinterpret_cast<uintptr_t>(g_heldBack[i]->getMaterial());
+    }
+    if (signature == g_lastHeldBackSignature) {
+        return;
+    }
+    g_lastHeldBackSignature = signature;
+    char line[256];
+    std::snprintf(
+        line, sizeof(line), "see-through layers held back this frame: %u", g_heldBackCount);
+    svc_log->info(mod_ctx, line);
+    for (uint32_t i = 0; i < g_heldBackCount; ++i) {
+        J3DMatPacket* packet = g_heldBack[i];
+        J3DMaterial* material = packet->getMaterial();
+        J3DPEBlock* pe = material != nullptr ? material->getPEBlock() : nullptr;
+        const char* name = packet_material_name(packet);
+        char type[5] = "----";
+        if (pe != nullptr) {
+            const u32 t = pe->getType();
+            type[0] = static_cast<char>(t >> 24);
+            type[1] = static_cast<char>(t >> 16);
+            type[2] = static_cast<char>(t >> 8);
+            type[3] = static_cast<char>(t);
+        }
+        const J3DBlend* blend = pe != nullptr ? pe->getBlend() : nullptr;
+        const J3DZMode* z = pe != nullptr ? pe->getZMode() : nullptr;
+        const J3DAlphaComp* comp = pe != nullptr ? pe->getAlphaComp() : nullptr;
+        FogConfig config;
+        const MaterialFog state = material_fog(material, config);
+        char fog[96];
+        if (state == MaterialFog::Live) {
+            std::snprintf(fog, sizeof(fog), "fog type %u rgb(%u,%u,%u) %.0f..%.0f%s",
+                static_cast<unsigned>(config.type), static_cast<unsigned>(config.color.r),
+                static_cast<unsigned>(config.color.g), static_cast<unsigned>(config.color.b),
+                config.startZ, config.endZ, find_frame_config(config) == kMaxFogConfigs ?
+                                               " (not a frame config)" : "");
+        } else {
+            std::snprintf(fog, sizeof(fog), "%s",
+                state == MaterialFog::Off ? "fog off" : "no fog block (inherits)");
+        }
+        std::snprintf(line, sizeof(line),
+            "  %u: %s pe %s blend %d src %d dst %d, z cmp %d upd %d, alpha %d, %s", i,
+            name != nullptr ? name : "(unnamed)", type,
+            blend != nullptr ? blend->getBlendMode() : -1,
+            blend != nullptr ? blend->getSrcFactor() : -1,
+            blend != nullptr ? blend->getDstFactor() : -1,
+            z != nullptr ? z->getCompareEnable() : -1, z != nullptr ? z->getUpdateEnable() : -1,
+            comp != nullptr ? static_cast<int>(comp->mID) : -1, fog);
+        svc_log->info(mod_ctx, line);
+    }
+}
+
 void update_status_line() {
     if (g_frameConfigCount == 0) {
         std::snprintf(g_statusText, sizeof(g_statusText),
@@ -1537,6 +1605,7 @@ void on_scene_begin(ModContext*, const GfxStageContext*, void*) {
         return;
     }
     g_skipUnfogged = get_bool_option(g_cvarSkipUnfogged, true);
+    g_diagInPlace = get_bool_option(g_cvarDiagInPlace, false);
     g_debugView = static_cast<uint32_t>(std::clamp<int64_t>(get_int_option(g_cvarDebugView, 0), 0,
         static_cast<int64_t>(kDebugReplayCoverage)));
     g_sensesExempt = wolf_senses_active() && get_bool_option(g_cvarExceptions, true);
@@ -1631,6 +1700,7 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext*, void*) {
 
     update_status_line();
     log_fog_configs();
+    log_held_back_layers();
 }
 
 // Pre-hook on dComIfGd_drawXluListBG. mDoGph_Painter calls it every frame directly after
@@ -1741,6 +1811,12 @@ ModResult build_controls_tab(
         "configuration's type or colour changes, and notes when the per-pixel replay starts or "
         "stops and when Wolf Senses starts or ends.",
         g_cvarLogConfigs);
+
+    add_toggle(left, "Draw See-Through Layers In Place",
+        "Diagnostic. Off: see-through layers (they blend, or write no depth) are held back and "
+        "drawn after the fog pass with their own fog, as in the release. On: nothing is held back; "
+        "they draw where the game draws them and the fog pass fogs them with what is behind.",
+        g_cvarDiagInPlace);
     return MOD_OK;
 }
 
@@ -1873,7 +1949,8 @@ ModResult init(ModError* error) {
     }
     if constexpr (kShowDiagnostics) {
         if (register_int("fogDebug", 0, g_cvarDebugView) != MOD_OK ||
-            register_bool("fogLogConfigs", false, g_cvarLogConfigs) != MOD_OK)
+            register_bool("fogLogConfigs", false, g_cvarLogConfigs) != MOD_OK ||
+            register_bool("fogDiagInPlace", false, g_cvarDiagInPlace) != MOD_OK)
         {
             return mods::set_error(error, MOD_ERROR, "could not register options");
         }
@@ -1910,7 +1987,8 @@ void shutdown() {
     svc_resource->free(mod_ctx, &g_shaderSource);
     release_pipelines();
     g_cvarEnabled = g_cvarSkipUnfogged = g_cvarExceptions = g_cvarDebugView = 0;
-    g_cvarLogConfigs = 0;
+    g_cvarLogConfigs = g_cvarDiagInPlace = 0;
+    g_diagInPlace = false;
     g_drawType = g_sceneBeginHook = g_sceneAfterOpaqueHook = 0;
     g_controlsWindow = 0;
     g_hooksOk = false;
