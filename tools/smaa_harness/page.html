@@ -61,8 +61,27 @@ fn sdelta(a: vec2i, b: vec2i, dims: vec2u) -> f32 {
     var edges = colour_edges;`;
   const colourSrc = edgeSrc.replace('@compute', colourFns + '@compute').replace(marker, colourBlock)
     .replace(pol, '    let signed_lt = vec2f(sdelta(p, p + vec2i(-1i, 0i), dims), sdelta(p, p + vec2i(0i, -1i), dims));');
+  // Experimental normal-edge variants (harness only). 'geoLC' keeps a normal edge only if no neighbouring
+  // boundary's normal step is more than local_contrast_factor times larger (the luma rule, applied to normals),
+  // which should drop the steps inside a smoothly curved surface. 'geoGate' also requires a luma step of 0.03.
+  const nFns = `
+fn ndelta(a: vec2i, b: vec2i) -> f32 {
+    let ndims = textureDimensions(normal_tex);
+    let na = textureLoad(normal_tex, clamp_coord(a, ndims), 0i);
+    let nb = textureLoad(normal_tex, clamp_coord(b, ndims), 0i);
+    if (na.w < 0.5 || nb.w < 0.5) { return 0.0; }
+    return 1.0 - dot(normalize(na.xyz * 2.0 - 1.0), normalize(nb.xyz * 2.0 - 1.0));
+}
+`;
+  const nTest = 'step(vec2f(uniforms.normal_threshold), normal_delta),';
+  if (!edgeSrc.includes(nTest)) throw new Error('geometric block changed: update the normal variants');
+  const lcMask = `step(vec2f(uniforms.normal_threshold), normal_delta) * step(
+                max(vec2f(ndelta(p + vec2i(1i, 0i), p), ndelta(p + vec2i(0i, 1i), p)), vec2f(ndelta(p + vec2i(-1i, 0i), p + vec2i(-2i, 0i)), ndelta(p + vec2i(0i, -1i), p + vec2i(0i, -2i)))),
+                uniforms.local_contrast_factor * normal_delta),`;
+  const gateMask = 'step(vec2f(uniforms.normal_threshold), normal_delta) * step(vec2f(0.03), delta_lt),';
+  const withFns = (src) => src.replace('@compute', nFns + '@compute');
   const edgePipes = {};
-  for (const [k, v] of Object.entries({ luma: edgeSrc, colour: colourSrc })) edgePipes[k] = device.createComputePipeline({ layout: 'auto', compute: { module: mod(v), entryPoint: 'edge_detection' } });
+  for (const [k, v] of Object.entries({ luma: edgeSrc, colour: colourSrc, geoLC: withFns(edgeSrc).replace(nTest, lcMask), geoGate: edgeSrc.replace(nTest, gateMask) })) edgePipes[k] = device.createComputePipeline({ layout: 'auto', compute: { module: mod(v), entryPoint: 'edge_detection' } });
   const weightPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(weightSrc), entryPoint: 'blend_weights' } });
   const blendMod = mod(blendSrc);
   const drawPipe = device.createRenderPipeline({
