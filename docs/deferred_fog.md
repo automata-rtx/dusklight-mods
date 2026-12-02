@@ -6,7 +6,7 @@ ambient occlusion darken the surfaces *under* the fog instead of darkening the f
 | | |
 | :-- | :-- |
 | Mod id | `dev.automata.deferred_fog` (`mods/deferred_fog/`) |
-| Version | `3.0.0-a`, a test build of the measured-fog replay (see `mods/deferred_fog/mod.json`); the last release is 2.0.0 |
+| Version | `3.0.0-b`, a test build of the measured-fog replay (see `mods/deferred_fog/mod.json`); the last release is 2.0.0 |
 | Kind | **Game-linked**: includes game headers, calls game functions and hooks eleven of them. It must be built against the game build it runs on |
 | Game build | Dusklight `v2.0.0` |
 
@@ -210,7 +210,7 @@ frame they were held back, whether or not the fog pass ran.
 
 **Overlays on the terrain stay in place** (`is_terrain_overlay`). The terrain materials
 `dKy_bg_MAxx_proc` treats as ground, by the polygon code at name positions 3..6 (`MA00`, `MA01`,
-`MA04`, `MA16`: the materials that carry the cloud shadow), are never held back. While the camera is
+`MA04`, `MA16`: the materials that carry the cloud shadow), and `MA15`, are never held back. While the camera is
 above water it turns `MA01` into an overlay that writes no depth (`l_zmodeUpDisable`), such as a
 road over the ground. Such an overlay lies on the terrain under it, under the same room fog, so both
 layers have the same fog factor *f* and `a·fog(O) + (1 − a)·fog(G) = fog(a·O + (1 − a)·G)`: the fog
@@ -223,6 +223,12 @@ never 1, and each room, map unit and grass draw reloads slot 1 with its own room
 it darker than the game; it also had the replay's viewport defect (below), so which of the two
 darkened it was not measured. In the replay the overlay is drawn like any other material and stamps
 its own configuration, the same as the terrain's.
+
+`MA15` is not a ground code; it is on the list because of a measurement. Arbiter's Grounds'
+draining sand pits are covered by `cc_MA15_sand_v_x`, a blended sheet on the pit floor that writes
+no depth. Held back, it put an olive wash (the room's fog colour) over the pits; drawn in place, by
+a diagnostic switch that held nothing back, the pits matched the game. Why the late draw differs
+was not measured; the inherited-state mechanism above is the likely one.
 
 The list holds 512 packets; a layer that does not fit is drawn in place (`+O in place` on the Status
 line). Map units (`dBgp_c`) and the self-drawing packets do not draw through `J3DMatPacket::draw`

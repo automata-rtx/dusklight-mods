@@ -1024,6 +1024,16 @@ bool was_held_back(const J3DMatPacket* packet) {
     return std::find(begin, end, packet) != end;
 }
 
+// The packet's material name from its model's name table, or null.
+const char* packet_material_name(J3DMatPacket* packet) {
+    J3DMaterial* material = packet->getMaterial();
+    J3DShapePacket* shape = packet->getShapePacket();
+    J3DModel* model = shape != nullptr ? shape->getModel() : nullptr;
+    J3DModelData* data = model != nullptr ? model->getModelData() : nullptr;
+    JUTNameTab* names = data != nullptr ? data->getMaterialName() : nullptr;
+    return names != nullptr && material != nullptr ? names->getName(material->getIndex()) : nullptr;
+}
+
 // The terrain materials dKy_bg_MAxx_proc treats as ground, by the polygon code at name positions
 // 3..6: MA00, MA01, MA04 and MA16, the materials that carry the cloud shadow (it writes the
 // cloud-shadow density into their TEV constant colour 1). While the camera is above water it turns
@@ -1035,22 +1045,16 @@ bool was_held_back(const J3DMatPacket* packet) {
 // not set itself, not what the terrain draw before it left. GX light 1 is one: terrain materials
 // get their own lights in slots 0 and 2-7 (setLightTevColorType_MAJI_sub), and every room, map
 // unit and grass draw reloads slot 1 with its own room and light ratio (dKy_GlobalLight_set).
-// The packet's material name from its model's name table, or null.
-const char* packet_material_name(J3DMatPacket* packet) {
-    J3DMaterial* material = packet->getMaterial();
-    J3DShapePacket* shape = packet->getShapePacket();
-    J3DModel* model = shape != nullptr ? shape->getModel() : nullptr;
-    J3DModelData* data = model != nullptr ? model->getModelData() : nullptr;
-    JUTNameTab* names = data != nullptr ? data->getMaterialName() : nullptr;
-    return names != nullptr && material != nullptr ? names->getName(material->getIndex()) : nullptr;
-}
-
+// MA15 joins them: Arbiter's Grounds' draining sand (cc_MA15_sand_v_x) is a sheet on the pit
+// floor that writes no depth. Held back, it put an olive wash over the pits; drawn in place
+// (measured with a diagnostic switch) it matches the game.
 bool is_terrain_overlay(J3DMatPacket* packet) {
     const char* name = packet_material_name(packet);
     if (name == nullptr || std::strlen(name) < 7) {
         return false;
     }
-    static constexpr const char* kGroundCodes[] = {"MA00", "MA01", "MA04", "MA16"};
+    static constexpr const char* kGroundCodes[] = {
+        "MA00", "MA01", "MA04", "MA15", "MA16"};
     for (const char* code : kGroundCodes) {
         if (std::memcmp(name + 3, code, 4) == 0) {
             return true;

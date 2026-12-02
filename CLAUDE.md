@@ -57,9 +57,9 @@ and `docs/authored_normals.md` (the normal buffer), `docs/japanese-naming.md` (g
   own fog. Keep `install_hooks` all-or-nothing.
 - **See-through J3D layers are held back** (skipped in the opaque world, drawn after the fog pass
   with their own fog). Whatever is held back must be drawn that frame; `draw_held_back_layers` runs
-  from `on_xlu_list_bg_pre` unconditionally. Overlays on the terrain (`MA00`/`MA01`/`MA04`/`MA16`,
-  `is_terrain_overlay`) stay in place: there the fog pass is exact, and drawn late they inherit
-  other draws' state (GX light 1).
+  from `on_xlu_list_bg_pre` unconditionally. Overlays on the terrain
+  (`MA00`/`MA01`/`MA04`/`MA15`/`MA16`, `is_terrain_overlay`) stay in place: there the fog pass is
+  exact, and drawn late they inherit other draws' state (GX light 1; `MA15` sand washed olive).
 - **The replay overrides GX state after a material's display list has loaded it.** Stamp with
   display lists, never the GX API, and set every field of a packed GX register (`put_gen_mode`,
   both stages of a TEV-order pair): aurora's API rebuilds the register from its own copy, which
