@@ -73,18 +73,18 @@ fn cdelta(a: vec2i, b: vec2i, dims: vec2u) -> f32 {
 
   // SmaaUniforms, 64 bytes (mods/smaa/src/mod.cpp): size, 1/size, thresholds, search steps, local
   // contrast, blend strength, pad, flags, debug view.
-  const uniformBuf = (flags) => {
+  const uniformBuf = (flags, debug) => {
     const buf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const f = new Float32Array(16), u = new Uint32Array(f.buffer);
     f[0] = W; f[1] = H; f[2] = 1 / W; f[3] = 1 / H;
     f[4] = opts.threshold; f[5] = opts.normalThreshold; f[6] = opts.depthThreshold; f[7] = opts.maxSteps;
     f[8] = opts.localContrast; f[9] = opts.blendStrength; f[10] = 0;
-    u[11] = flags; u[12] = 0;
+    u[11] = flags; u[12] = debug || 0;
     device.queue.writeBuffer(buf, 0, f);
     return buf;
   };
 
-  return async function smaa(scene, variant, useGeo) {
+  return async function smaa(scene, variant, useGeo, debug) {
     const edgePipe = edgePipes[variant];
     const color = mk('rgba8unorm', U.TEXTURE_BINDING | U.COPY_DST | U.COPY_SRC);
     const normal = mk('rgb10a2unorm', U.TEXTURE_BINDING | U.COPY_DST);
@@ -93,9 +93,9 @@ fn cdelta(a: vec2i, b: vec2i, dims: vec2u) -> f32 {
     device.queue.writeTexture({ texture: normal }, scene.nrm, { bytesPerRow: W * 4 }, [W, H]);
     device.queue.writeTexture({ texture: depth }, scene.depth, { bytesPerRow: W * 4 }, [W, H]);
     const edges = mk('rgba8unorm', U.STORAGE_BINDING | U.TEXTURE_BINDING);
-    const blend = mk('rgba8unorm', U.STORAGE_BINDING | U.TEXTURE_BINDING);
+    const blend = mk('rgba8unorm', U.STORAGE_BINDING | U.TEXTURE_BINDING | U.COPY_SRC);
     const target = mk('rgba8unorm', U.RENDER_ATTACHMENT | U.COPY_DST | U.COPY_SRC);
-    const ub = uniformBuf(useGeo ? 1 : 0);
+    const ub = uniformBuf(useGeo ? 1 : 0, debug);
     const cv = color.createView(), ev = edges.createView(), bv = blend.createView();
     // Same stand-in rule as the mod: with geometric edges off, the colour view fills both slots.
     const nv = useGeo ? normal.createView() : cv, dv = useGeo ? depth.createView() : cv;
@@ -113,14 +113,18 @@ fn cdelta(a: vec2i, b: vec2i, dims: vec2u) -> f32 {
     cp.setPipeline(edgePipe); cp.setBindGroup(0, edgeBG); cp.dispatchWorkgroups(Math.ceil(W / 8), Math.ceil(H / 8));
     cp.setPipeline(weightPipe); cp.setBindGroup(0, weightBG); cp.dispatchWorkgroups(Math.ceil(W / 16), Math.ceil(H / 16));
     cp.end();
-    const rp = enc.beginRenderPass({ colorAttachments: [{ view: target.createView(), loadOp: 'load', storeOp: 'store' }] });
+    const rp = enc.beginRenderPass({ colorAttachments: [{ view: target.createView(), loadOp: debug ? 'clear' : 'load', clearValue: [0, 0, 0, 1], storeOp: 'store' }] });
     rp.setPipeline(drawPipe); rp.setBindGroup(0, drawBG); rp.draw(3); rp.end();
     const out = device.createBuffer({ size: W * H * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
     enc.copyTextureToBuffer({ texture: target }, { buffer: out, bytesPerRow: W * 4 }, [W, H]);
+    const bout = device.createBuffer({ size: W * H * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    enc.copyTextureToBuffer({ texture: blend }, { buffer: bout, bytesPerRow: W * 4 }, [W, H]);
     device.queue.submit([enc.finish()]);
     await out.mapAsync(GPUMapMode.READ);
     const res = new Uint8Array(out.getMappedRange().slice(0)); out.unmap();
-    return { rgba: res, errors };
+    await bout.mapAsync(GPUMapMode.READ);
+    const blendRaw = new Uint8Array(bout.getMappedRange().slice(0)); bout.unmap();
+    return { rgba: res, blendRaw, errors };
   };
 }
 
@@ -163,10 +167,20 @@ window.run = async (data, opts, crops, zones) => {
   const files = {}, metrics = [], errors = [];
   for (const name of Object.keys(data)) {
     const scene = { colour: b64(data[name].colour), nrm: new Uint32Array(b64(data[name].nrm).buffer), depth: new Float32Array(b64(data[name].depth).buffer) };
-    const truth = await loadPng('/tools/smaa_harness/testdata/ground-truth/' + name + '-16x.png');
+    const truth = data[name].truth ? b64(data[name].truth) : await loadPng('/tools/smaa_harness/testdata/ground-truth/' + name + '-16x.png');
     const outs = { aliased: scene.colour };
     for (const [key, variant, geo] of [['smaa', 'luma', false], ['geo', 'luma', true], ['colour', 'colour', false], ['union', 'union', false]]) {
       const r = await run(scene, variant, geo); errors.push(...r.errors); outs[key] = r.rgba;
+    }
+    if (opts.dump) {
+      const raw = {};
+      const enc = (u8) => { let t = ''; for (let i = 0; i < u8.length; i += 0x8000) t += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(t); };
+      for (const k of Object.keys(outs)) raw[k] = enc(outs[k]);
+      raw.truth = enc(truth);
+      raw.edges = enc((await run(scene, 'luma', false, 1)).rgba);
+      raw.weights = enc((await run(scene, 'luma', false, 2)).rgba);
+      raw.blend = enc((await run(scene, 'luma', false, 0)).blendRaw);
+      files[name + '.raw'] = raw;
     }
     for (const [zname, rect] of [['whole scene', [0, 0, W, H]], ...zones[name]]) {
       const m = { scene: name, zone: zname, area: (rect[2] - rect[0]) * (rect[3] - rect[1]) };

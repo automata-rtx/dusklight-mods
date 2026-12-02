@@ -13,6 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const { sceneA, sceneB, render } = require('./scenes');
+const synth = require('./synth');
 
 const repoRoot = path.resolve(__dirname, '..', '..');
 const server = http.createServer((req, res) => {
@@ -37,7 +38,13 @@ const server = http.createServer((req, res) => {
 
   const b64 = (ta) => Buffer.from(ta.buffer, ta.byteOffset, ta.byteLength).toString('base64');
   const data = {};
-  for (const [name, mk] of [['A', sceneA], ['B', sceneB]]) {
+  let synthZones = null;
+  if (opts.synth) {
+    // Synthetic edge patterns with an exact truth (see synth.js), instead of the two scenes.
+    const sy = synth.build(); synthZones = sy.zones;
+    data.S = { colour: b64(sy.colour), nrm: b64(sy.nrm), depth: b64(sy.depth), truth: b64(sy.truth) };
+  }
+  if (!opts.synth) for (const [name, mk] of [['A', sceneA], ['B', sceneB]]) {
     const r = render(mk());
     if (r.backfacing) throw new Error('scene ' + name + ' has back-facing normals: ' + r.backfacing);
     data[name] = { colour: b64(r.colour), nrm: b64(r.nrm), depth: b64(r.depth) };
@@ -55,8 +62,12 @@ const server = http.createServer((req, res) => {
     // Approximate horizontal bands: sky/hills/tree top, house/fence/grass band, receding ground.
     B: [['top (sky, hills, wires)', [0, 0, 512, 165]], ['middle (house, fence, grass)', [0, 165, 512, 265]], ['bottom (ground, path)', [0, 265, 512, 384]]],
   };
+  if (synthZones) zones.S = synthZones;
   const r = await page.evaluate(([d, o, c, z]) => window.run(d, o, c, z), [data, opts, crops, zones]);
-  for (const [name, url] of Object.entries(r.files)) fs.writeFileSync(path.join(outDir, name), Buffer.from(url.split(',')[1], 'base64'));
+  for (const [name, url] of Object.entries(r.files)) {
+    if (name.endsWith('.raw')) { for (const [k, v] of Object.entries(url)) fs.writeFileSync(path.join(outDir, name.replace('.raw', '') + '-' + k + '.rgba'), Buffer.from(v, 'base64')); }
+    else fs.writeFileSync(path.join(outDir, name), Buffer.from(url.split(',')[1], 'base64'));
+  }
   if (r.errors.length) console.log('GPU errors:', r.errors);
   console.log('options', JSON.stringify(opts));
   const lines = [];
