@@ -1,0 +1,365 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SMAA harness</title>
+<script>
+// Runs the mod's real SMAA shaders (mods/smaa/res/*.wgsl) on a synthetic test scene in headless
+// Chromium (WebGPU) and compares the result against a supersampled reference.
+//
+// Inputs are shaped like the ones Dusklight gives SMAA (docs/normal_buffer_portability.md):
+//   colour  rgba8unorm, gamma-encoded LDR, no antialiasing (the game never enables MSAA)
+//   normal  rgb10a2unorm, VIEW space, encoded n*0.5+0.5, alpha 1 = valid normal, 0 = none (sky)
+//   depth   r32float, raw REVERSED-Z (1 = near, sky = 0)
+// Authored normals are smooth across curved surfaces, so domes and spheres carry smooth normals.
+// View-space axes: +X right, +Y up, camera looks down -Z, so a surface facing the camera is
+// (0,0,1). SMAA only takes dot products between two normals, so the handedness cannot change its
+// result. Blending happens in gamma space, as in the game.
+//
+// What is invented: the depth values (raw = NEAR / view-z, with made-up near and z) and the
+// lighting. The thresholds act on relative raw-depth steps, so the z ratios are what matter.
+
+const W = 640, H = 600, PW = 160, PH = 200; // 4 x 3 panels
+const NEAR = 10, WALL_Z = 400;
+
+// ---------------------------------------------------------------- scene -------------------
+const rad = (d) => d * Math.PI / 180;
+const grey = (v) => [v, v, v];
+const val = (v, x, y, base) => (typeof v === 'function' ? v(x, y, base) : v);
+const segDist = (px, py, x0, y0, x1, y1) => {
+  const dx = x1 - x0, dy = y1 - y0;
+  const t = Math.max(0, Math.min(1, ((px - x0) * dx + (py - y0) * dy) / (dx * dx + dy * dy)));
+  return Math.hypot(px - (x0 + t * dx), py - (y0 + t * dy));
+};
+// Shape tests: (x,y) inside?
+const fan = (ox, oy, r0, r1, angles, w) =>
+  (x, y) => angles.some((a) => segDist(x, y, ox + r0 * Math.cos(rad(a)), oy - r0 * Math.sin(rad(a)),
+                                       ox + r1 * Math.cos(rad(a)), oy - r1 * Math.sin(rad(a))) <= w / 2);
+const line = (x0, y0, x1, y1, w) => (x, y) => segDist(x, y, x0, y0, x1, y1) <= w / 2;
+const ring = (cx, cy, r, w) => (x, y) => Math.abs(Math.hypot(x - cx, y - cy) - r) <= w / 2;
+const disc = (cx, cy, r) => (x, y) => Math.hypot(x - cx, y - cy) <= r;
+const rect = (x0, y0, x1, y1) => (x, y) => x >= x0 && x < x1 && y >= y0 && y < y1;
+const ellipseRing = (cx, cy, rx, ry, w) => (x, y) => {
+  const u = (x - cx) / rx, v = (y - cy) / ry;
+  const f = Math.hypot(u, v) - 1;
+  const g = Math.hypot(u / rx, v / ry) / Math.max(Math.hypot(u, v), 1e-6);
+  return Math.abs(f) / Math.max(g, 1e-6) <= w / 2;
+};
+const sine = (y0, amp, period, w) => (x, y) => {
+  const f = y0 + amp * Math.sin(2 * Math.PI * x / period);
+  const s = Math.sqrt(1 + Math.pow(amp * 2 * Math.PI / period * Math.cos(2 * Math.PI * x / period), 2));
+  return Math.abs(y - f) / s <= w / 2;
+};
+const rotSquare = (cx, cy, side, deg) => (x, y) => {
+  const c = Math.cos(rad(deg)), s = Math.sin(rad(deg));
+  const u = (x - cx) * c + (y - cy) * s, v = -(x - cx) * s + (y - cy) * c;
+  return Math.abs(u) <= side / 2 && Math.abs(v) <= side / 2;
+};
+const tri = (ax, ay, bx, by, cx, cy) => (x, y) => {
+  const s = (px, py, qx, qy) => (x - qx) * (py - qy) - (px - qx) * (y - qy);
+  const d1 = s(ax, ay, bx, by), d2 = s(bx, by, cx, cy), d3 = s(cx, cy, ax, ay);
+  return !((d1 < 0 || d2 < 0 || d3 < 0) && (d1 > 0 || d2 > 0 || d3 > 0));
+};
+const hexagon = (cx, cy, R) => (x, y) => {
+  const a = R * Math.cos(rad(30));
+  for (let k = 0; k < 6; k++) {
+    if ((x - cx) * Math.cos(rad(60 * k)) + (-(y - cy)) * Math.sin(rad(60 * k)) > a) return false;
+  }
+  return true;
+};
+const norm3 = (v) => { const l = Math.hypot(...v); return [v[0] / l, v[1] / l, v[2] / l]; };
+
+// A shape: { t: test, col, zf (z factor vs the surface behind; omit = painted on it), z, n, shade }.
+//   painted (no zf): same depth and normal as what is behind, only the colour differs.
+//   geometry (zf): its own depth, and a camera-facing normal unless n is given.
+const P = (col, t) => ({ col, t });                       // painted
+const G = (col, t, zf, extra) => ({ col, t, zf, ...extra }); // geometry
+// A smooth dome / sphere (authored normals are smooth). Hemisphere of radius r, centre (cx,cy).
+// onWall: depth continuous with the surface behind at the silhouette; else floats at zc.
+const dome = (col, cx, cy, r, shade, zc) => G(col, disc(cx, cy, r), undefined, {
+  shade,
+  z: (x, y, base) => {
+    const q = Math.sqrt(Math.max(0, 1 - (Math.hypot(x - cx, y - cy) / r) ** 2));
+    return (zc === undefined ? base : zc) - r * q;
+  },
+  n: (x, y) => {
+    const dx = (x - cx) / r, dy = (y - cy) / r, q = Math.sqrt(Math.max(0, 1 - dx * dx - dy * dy));
+    return [dx, -dy, q];
+  },
+});
+
+const BLACK = grey(0.04), WHITE = grey(0.96);
+const ALL10 = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90];
+const ALL7 = [0, 15, 30, 45, 60, 75, 90];
+const WALL = { z: WALL_Z, n: [0, 0, 1] };
+
+const LIGHT = norm3([-0.4, 0.6, 0.7]);
+const FLAT = grey(1);
+
+const PANELS = [
+  // ---- painted: colour edges only (depth and normal identical either side) ----
+  { name: 'fan-1px', bg: { col: WHITE, ...WALL }, shapes: [P(BLACK, fan(8, 192, 14, 150, ALL10, 1))] },
+  { name: 'fan-3px', bg: { col: WHITE, ...WALL }, shapes: [P(BLACK, fan(8, 192, 14, 150, ALL10, 3))] },
+  { name: 'lengths', bg: { col: WHITE, ...WALL }, shapes: [
+      ...[6, 12, 24, 48, 96].map((L, i) => P(BLACK, line(10, 14 + i * 16, 10 + L * Math.cos(rad(6)), 14 + i * 16 - L * Math.sin(rad(6)), 1.5))),
+      ...[[8, 12], [30, 24], [62, 40], [100, 70]].map(([x, L]) => P(BLACK, line(x, 192, x + L * 0.7071, 192 - L * 0.7071, 1.5))),
+    ] },
+  { name: 'curves', bg: { col: WHITE, ...WALL }, shapes: [
+      P(BLACK, ring(22, 24, 14, 1)), P(BLACK, ring(58, 24, 14, 3)), P(BLACK, disc(96, 24, 14)), P(BLACK, ring(132, 24, 6, 1)),
+      P(BLACK, ellipseRing(80, 78, 62, 22, 1.5)), P(BLACK, sine(130, 12, 60, 1)), P(BLACK, sine(160, 12, 40, 3)),
+      P(BLACK, ring(80, 485, 300, 1)),
+    ] },
+  // ---- the same kinds of shape as real geometry, nearer than the wall by 20% ----
+  { name: 'geo-white-on-black', bg: { col: BLACK, ...WALL }, shapes: [
+      G(WHITE, fan(8, 192, 14, 150, ALL7, 2), 0.8), G(WHITE, disc(120, 40, 22), 0.8), G(WHITE, ring(120, 110, 22, 2), 0.8) ] },
+  { name: 'geo-isoluminant', bg: { col: [0.10, 0.40, 0.10], ...WALL }, shapes: [
+      G([0.80, 0.20, 0.20], fan(8, 192, 14, 150, ALL7, 3), 0.8), G([0.80, 0.20, 0.20], disc(120, 40, 22), 0.8),
+      G([0.80, 0.20, 0.20], ring(110, 120, 28, 3), 0.8) ] },
+  { name: 'geo-low-contrast', bg: { col: grey(0.50), ...WALL }, shapes: [
+      ...[0, 20, 45, 70].map((a) => G(grey(0.75), line(10, 95, 10 + 100 * Math.cos(rad(a)), 95 - 90 * Math.sin(rad(a)), 3), 0.8)),
+      ...[0, 20, 45, 70].map((a) => G(grey(0.64), line(10, 195, 10 + 100 * Math.cos(rad(a)), 195 - 90 * Math.sin(rad(a)), 3), 0.8)),
+    ] },
+  { name: 'geo-filled-shapes', bg: { col: [0.85, 0.75, 0.45], ...WALL }, shapes: [
+      G([0.15, 0.25, 0.70], disc(40, 36, 24), 0.8), G([0.15, 0.25, 0.70], ring(110, 36, 22, 3), 0.8),
+      ...[0, 15, 30, 45].map((a, i) => G([0.60, 0.10, 0.10], rotSquare(22 + i * 38, 100, 26, a), 0.8)),
+      G([0.10, 0.45, 0.15], tri(10, 190, 70, 190, 40, 140), 0.8),
+      G([0.20, 0.20, 0.20], line(90, 188, 150, 138, 6), 0.8) ] },
+  // ---- geometry that luma cannot see: same colour as the wall, only depth differs ----
+  { name: 'depth-only', bg: { col: grey(0.55), ...WALL }, shapes: [
+      // discs nearer by 0.5%, 3%, 10%, 50%  (depth threshold default = 2%)
+      ...[0.995, 0.97, 0.90, 0.50].map((zf, i) => G(grey(0.55), disc(22 + i * 38, 26, 15), zf)),
+      // fan of 3px lines, 20% nearer
+      G(grey(0.55), fan(8, 192, 14, 150, ALL7, 3), 0.8),
+      // thin 1px lines, 3% and 10% nearer
+      G(grey(0.55), line(100, 80, 150, 150, 1), 0.97), G(grey(0.55), line(120, 70, 150, 120, 1), 0.90),
+    ] },
+  // ---- creases and smooth surfaces: continuous depth, normals differ, mild shading ----
+  { name: 'creases-and-domes', bg: { col: grey(0.60), ...WALL }, shapes: [
+      // isometric cube: three faces, same depth as the wall, only the normals differ
+      G(grey(0.60), hexagon(40, 45, 32), undefined, {
+        z: (x, y, base) => base, shade: 0.12,
+        n: (x, y) => {
+          const a = ((Math.atan2(-(y - 45), x - 40) * 180 / Math.PI) + 360) % 360;
+          if (a >= 30 && a < 150) return norm3([0, 0.8, 0.6]);       // top
+          if (a >= 150 && a < 270) return norm3([-0.7, -0.3, 0.65]); // left
+          return norm3([0.7, -0.3, 0.65]);                            // right
+        } }),
+      // V groove: two planes meeting at a crease, continuous depth
+      G(grey(0.60), rect(92, 12, 150, 80), undefined, {
+        z: (x, y, base) => base, shade: 0.12,
+        n: (x) => (x < 121 ? norm3([-0.5, 0, 0.866]) : norm3([0.5, 0, 0.866])) }),
+      dome(grey(0.60), 35, 125, 24, 0.5),            // dome sitting on the wall (silhouette depth continuous)
+      dome(grey(0.60), 100, 128, 22, 0.5, 340),      // sphere floating 15% nearer
+      dome(grey(0.60), 20, 178, 6, 0.5),             // small dome on the wall
+      dome(grey(0.60), 60, 178, 9, 0.5, 340),        // small sphere
+      dome(grey(0.60), 100, 178, 4, 0.5, 340),       // tiny sphere
+    ] },
+  // ---- sky behind silhouettes: depth 0, no normal ----
+  { name: 'sky-silhouettes', bg: { col: [0.55, 0.75, 0.95], z: Infinity, n: null }, shapes: [
+      G([0.08, 0.15, 0.08], (x, y) => y > 150 + 15 * Math.sin(x / 25), 0.5), // hill line
+      G([0.08, 0.15, 0.08], line(40, 155, 40, 100, 3), 0.5),                 // trunk
+      G([0.08, 0.15, 0.08], (x, y) => disc(40, 90, 18)(x, y) || disc(28, 100, 14)(x, y) || disc(52, 100, 14)(x, y), 0.5),
+      G([0.08, 0.15, 0.08], line(90, 60, 90, 170, 1), 0.5),                  // thin pole
+      G([0.08, 0.15, 0.08], line(90, 70, 150, 40, 1), 0.5), G([0.08, 0.15, 0.08], line(90, 70, 150, 110, 1), 0.5), // wires
+      G([0.08, 0.15, 0.08], fan(125, 150, 4, 40, [20, 45, 70, 95, 120, 145, 160], 1.5), 0.5), // bare branches
+    ] },
+  // ---- receding floor: depth and normal vary smoothly, painted grid, a box ----
+  { name: 'floor-and-box', bg: { col: [0.55, 0.50, 0.40], z: (x, y) => 40000 / (y + 100), n: norm3([0, 0.8, 0.6]) }, shapes: [
+      ...[20, 45, 75, 110, 150, 195].map((yy) => P([0.35, 0.32, 0.26], rect(0, yy - 0.75, 160, yy + 0.75))),
+      ...[-40, 0, 40, 80, 120, 160, 200].map((xe) => P([0.35, 0.32, 0.26], line(80, -100, xe, 200, 1.5))),
+      G([0.55, 0.50, 0.40], rect(100, 140, 130, 170), undefined, { z: () => 158, n: [0, 0, 1], shade: 0.12 }),
+      G([0.55, 0.50, 0.40], rect(100, 128, 130, 140), undefined, { z: () => 158, n: norm3([0, 0.8, 0.6]), shade: 0.12 }),
+    ] },
+];
+
+// The surface seen at (x, y) in sample space: { col, z, n }. n null = no normal (sky).
+function surfaceAt(x, y) {
+  const px = Math.floor(x / PW), py = Math.floor(y / PH);
+  const panel = PANELS[py * 4 + px];
+  const lx = x - px * PW, ly = y - py * PH;
+  const bz = val(panel.bg.z, lx, ly), bn = val(panel.bg.n, lx, ly);
+  let s = { col: panel.bg.col, z: bz, n: bn, shade: panel.bg.shade || 0 };
+  for (const sh of panel.shapes) {
+    if (!sh.t(lx, ly)) continue;
+    const z = sh.z !== undefined ? val(sh.z, lx, ly, bz) : bz * (sh.zf || 1);
+    const n = sh.n !== undefined ? val(sh.n, lx, ly) : (sh.zf !== undefined ? [0, 0, 1] : bn);
+    s = { col: sh.col, z, n, shade: sh.shade || 0 };
+  }
+  let c = s.col;
+  if (s.shade > 0 && s.n) {
+    const lam = Math.max(0, s.n[0] * LIGHT[0] + s.n[1] * LIGHT[1] + s.n[2] * LIGHT[2]);
+    const k = 1 - s.shade + s.shade * lam;
+    c = [c[0] * k, c[1] * k, c[2] * k];
+  }
+  return { col: c, z: s.z, n: s.n };
+}
+
+const u8 = (v) => Math.max(0, Math.min(255, Math.round(v * 255)));
+
+// Colour at ss x ss samples per pixel (1 = aliased); normals and depth only at the pixel centre.
+function renderColour(ss) {
+  const out = new Uint8Array(W * H * 4);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    let r = 0, g = 0, b = 0;
+    for (let j = 0; j < ss; j++) for (let i = 0; i < ss; i++) {
+      const c = surfaceAt(x + (i + 0.5) / ss, y + (j + 0.5) / ss).col;
+      r += c[0]; g += c[1]; b += c[2];
+    }
+    const n = ss * ss, o = (y * W + x) * 4;
+    out[o] = u8(r / n); out[o + 1] = u8(g / n); out[o + 2] = u8(b / n); out[o + 3] = 255;
+  }
+  return out;
+}
+function renderGeometry() {
+  const nrm = new Uint32Array(W * H), depth = new Float32Array(W * H);
+  const q10 = (v) => Math.max(0, Math.min(1023, Math.round((v * 0.5 + 0.5) * 1023)));
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const s = surfaceAt(x + 0.5, y + 0.5);
+    depth[y * W + x] = isFinite(s.z) ? NEAR / s.z : 0; // reversed-Z, sky = 0
+    if (s.n) { const n = norm3(s.n); nrm[y * W + x] = (q10(n[0]) | (q10(n[1]) << 10) | (q10(n[2]) << 20) | (3 << 30)) >>> 0; }
+    else nrm[y * W + x] = 0; // cleared to (0,0,0,0): alpha 0 = no normal
+  }
+  return { nrm, depth };
+}
+
+// ---------------------------------------------------------------- gpu ---------------------
+async function fetchText(u) { const r = await fetch(u); if (!r.ok) throw new Error(u + ' ' + r.status); return r.text(); }
+
+async function runAll(colour, geo, opts) {
+  const adapter = await navigator.gpu.requestAdapter();
+  const device = await adapter.requestDevice();
+  const errors = [];
+  device.addEventListener('uncapturederror', (e) => errors.push(e.error.message));
+  const base = '/mods/smaa/res/';
+  const [edgeSrc, weightSrc, blendSrc] = await Promise.all(
+    ['edge_detection', 'blend_weights', 'neighborhood_blend'].map((n) => fetchText(base + n + '.wgsl')));
+  const U = GPUTextureUsage;
+  const mk = (format, usage) => device.createTexture({ size: [W, H], format, usage });
+  const color = mk('rgba8unorm', U.TEXTURE_BINDING | U.COPY_DST | U.COPY_SRC);
+  const normal = mk('rgb10a2unorm', U.TEXTURE_BINDING | U.COPY_DST);
+  const depth = mk('r32float', U.TEXTURE_BINDING | U.COPY_DST);
+  device.queue.writeTexture({ texture: color }, colour, { bytesPerRow: W * 4 }, [W, H]);
+  device.queue.writeTexture({ texture: normal }, geo.nrm, { bytesPerRow: W * 4 }, [W, H]);
+  device.queue.writeTexture({ texture: depth }, geo.depth, { bytesPerRow: W * 4 }, [W, H]);
+
+  const mod = (code) => device.createShaderModule({ code });
+  const edgePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(edgeSrc), entryPoint: 'edge_detection' } });
+  const weightPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(weightSrc), entryPoint: 'blend_weights' } });
+  const blendMod = mod(blendSrc);
+  const drawPipe = device.createRenderPipeline({
+    layout: 'auto', vertex: { module: blendMod, entryPoint: 'vs_main' },
+    fragment: { module: blendMod, entryPoint: 'fs_main', targets: [{ format: 'rgba8unorm' }] },
+    primitive: { topology: 'triangle-list' } });
+  const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+
+  const uniformBuf = (flags, debug) => {
+    const buf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const f = new Float32Array(16), u = new Uint32Array(f.buffer);
+    f[0] = W; f[1] = H; f[2] = 1 / W; f[3] = 1 / H;
+    f[4] = opts.threshold; f[5] = opts.normalThreshold; f[6] = opts.depthThreshold; f[7] = opts.maxSteps;
+    f[8] = opts.localContrast; f[9] = opts.blendStrength; f[10] = 0;
+    u[11] = flags; u[12] = debug;
+    device.queue.writeBuffer(buf, 0, f);
+    return buf;
+  };
+
+  const readBack = async (enc, tex) => {
+    const b = device.createBuffer({ size: W * H * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    enc.copyTextureToBuffer({ texture: tex }, { buffer: b, bytesPerRow: W * 4 }, [W, H]);
+    return b;
+  };
+
+  async function pass(useGeo) {
+    const edges = mk('rgba8unorm', U.STORAGE_BINDING | U.TEXTURE_BINDING);
+    const blend = mk('rgba8unorm', U.STORAGE_BINDING | U.TEXTURE_BINDING);
+    const target = mk('rgba8unorm', U.RENDER_ATTACHMENT | U.COPY_DST | U.COPY_SRC);
+    const dbgE = mk('rgba8unorm', U.RENDER_ATTACHMENT | U.COPY_SRC);
+    const dbgW = mk('rgba8unorm', U.RENDER_ATTACHMENT | U.COPY_SRC);
+    const flags = useGeo ? 1 : 0;
+    const ub = [uniformBuf(flags, 0), uniformBuf(flags, 1), uniformBuf(flags, 2)];
+    const cv = color.createView(), ev = edges.createView(), bv = blend.createView();
+    // Same stand-in rule as the mod: with geometric edges off, the colour view fills both slots.
+    const nv = useGeo ? normal.createView() : cv, dv = useGeo ? depth.createView() : cv;
+    const edgeBG = device.createBindGroup({ layout: edgePipe.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: cv }, { binding: 1, resource: nv }, { binding: 2, resource: ev },
+      { binding: 3, resource: bv }, { binding: 4, resource: { buffer: ub[0] } }, { binding: 5, resource: dv } ] });
+    const weightBG = device.createBindGroup({ layout: weightPipe.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: ev }, { binding: 1, resource: bv }, { binding: 2, resource: { buffer: ub[0] } } ] });
+    const drawBG = (u) => device.createBindGroup({ layout: drawPipe.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: cv }, { binding: 1, resource: bv }, { binding: 2, resource: sampler },
+      { binding: 3, resource: { buffer: u } }, { binding: 4, resource: ev } ] });
+    const enc = device.createCommandEncoder();
+    enc.copyTextureToTexture({ texture: color }, { texture: target }, [W, H]);
+    const cp = enc.beginComputePass();
+    cp.setPipeline(edgePipe); cp.setBindGroup(0, edgeBG); cp.dispatchWorkgroups(Math.ceil(W / 8), Math.ceil(H / 8));
+    cp.setPipeline(weightPipe); cp.setBindGroup(0, weightBG); cp.dispatchWorkgroups(Math.ceil(W / 16), Math.ceil(H / 16));
+    cp.end();
+    const draw = (tex, u, load) => {
+      const rp = enc.beginRenderPass({ colorAttachments: [{ view: tex.createView(), loadOp: load ? 'load' : 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' }] });
+      rp.setPipeline(drawPipe); rp.setBindGroup(0, drawBG(u)); rp.draw(3); rp.end();
+    };
+    draw(target, ub[0], true); draw(dbgE, ub[1], false); draw(dbgW, ub[2], false);
+    const bufs = [await readBack(enc, target), await readBack(enc, dbgE), await readBack(enc, dbgW)];
+    device.queue.submit([enc.finish()]);
+    const out = [];
+    for (const b of bufs) { await b.mapAsync(GPUMapMode.READ); out.push(new Uint8Array(b.getMappedRange().slice(0))); b.unmap(); }
+    return { smaa: out[0], edges: out[1], weights: out[2] };
+  }
+  const luma = await pass(false);
+  const withGeo = await pass(true);
+  return { luma, geo: withGeo, errors };
+}
+
+// ---------------------------------------------------------------- output ------------------
+function toCanvas(rgba, zoom, crop) {
+  const [cx, cy, cw, ch] = crop;
+  const src = document.createElement('canvas'); src.width = W; src.height = H;
+  src.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(rgba), W, H), 0, 0);
+  const dst = document.createElement('canvas'); dst.width = cw * zoom; dst.height = ch * zoom;
+  const g = dst.getContext('2d'); g.imageSmoothingEnabled = false;
+  g.drawImage(src, cx, cy, cw, ch, 0, 0, cw * zoom, ch * zoom);
+  return dst;
+}
+function strip(cols, panel, zoom) {
+  const px = (panel % 4) * PW, py = Math.floor(panel / 4) * PH;
+  const pad = 6, lab = 34;
+  const c = document.createElement('canvas');
+  c.width = cols.length * (PW * zoom + pad) + pad; c.height = PH * zoom + lab + pad;
+  const g = c.getContext('2d'); g.fillStyle = '#444'; g.fillRect(0, 0, c.width, c.height);
+  g.font = '13px sans-serif'; g.fillStyle = '#fff';
+  cols.forEach(([label, im], i) => {
+    const x = pad + i * (PW * zoom + pad);
+    g.fillText(label, x, 14);
+    g.drawImage(toCanvas(im, zoom, [px, py, PW, PH]), x, lab);
+  });
+  return c.toDataURL('image/png');
+}
+function mae(a, b, panel) {
+  const px = (panel % 4) * PW, py = Math.floor(panel / 4) * PH;
+  let sum = 0, n = 0, bad = 0;
+  for (let y = py; y < py + PH; y++) for (let x = px; x < px + PW; x++) {
+    const o = (y * W + x) * 4;
+    const d = (Math.abs(a[o] - b[o]) + Math.abs(a[o + 1] - b[o + 1]) + Math.abs(a[o + 2] - b[o + 2])) / 3;
+    sum += d; n++; if (d > 20) bad++;
+  }
+  return { mae: sum / n, bad };
+}
+const normVis = (nrm) => { const o = new Uint8Array(W * H * 4); for (let i = 0; i < W * H; i++) { const v = nrm[i]; o[i * 4] = ((v & 1023) / 1023) * 255; o[i * 4 + 1] = (((v >> 10) & 1023) / 1023) * 255; o[i * 4 + 2] = (((v >> 20) & 1023) / 1023) * 255; o[i * 4 + 3] = 255; } return o; };
+const depthVis = (d) => { const o = new Uint8Array(W * H * 4); for (let i = 0; i < W * H; i++) { const v = Math.min(255, d[i] * 12 * 255); o[i * 4] = o[i * 4 + 1] = o[i * 4 + 2] = v; o[i * 4 + 3] = 255; } return o; };
+
+window.run = async (opts) => {
+  const aliased = renderColour(1), reference = renderColour(8), geo = renderGeometry();
+  const { luma, geo: withGeo, errors } = await runAll(aliased, geo, opts);
+  const metrics = PANELS.map((p, i) => ({ panel: p.name, aliased: mae(aliased, reference, i), luma: mae(luma.smaa, reference, i), geo: mae(withGeo.smaa, reference, i) }));
+  const nv = normVis(geo.nrm), dvis = depthVis(geo.depth);
+  const files = {};
+  PANELS.forEach((p, i) => {
+    files['panel-' + String(i).padStart(2, '0') + '-' + p.name + '.png'] = strip([
+      ['aliased input', aliased], ['SMAA luma only', luma.smaa], ['SMAA luma + geometric', withGeo.smaa], ['reference (8x8)', reference],
+      ['edges, luma only', luma.edges], ['edges, + geometric', withGeo.edges], ['normal buffer (n*0.5+0.5)', nv], ['depth (raw x12)', dvis]], i, 2);
+  });
+  const full = (rgba) => toCanvas(rgba, 2, [0, 0, W, H]).toDataURL('image/png');
+  files['full-aliased.png'] = full(aliased); files['full-smaa-luma.png'] = full(luma.smaa);
+  files['full-smaa-geo.png'] = full(withGeo.smaa); files['full-reference.png'] = full(reference);
+  files['full-normals.png'] = full(nv); files['full-depth.png'] = full(dvis); files['full-edges-geo.png'] = full(withGeo.edges);
+  return { files, metrics, errors };
+};
+</script>
