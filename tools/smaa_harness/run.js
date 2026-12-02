@@ -3,7 +3,7 @@
 //
 //   NODE_PATH=$(npm root -g) node tools/smaa_harness/run.js <out-dir> [key=value ...] [crop=Scene:name:x,y,w,h,zoom ...]
 //
-// Every collage is 2x2: aliased (top left), ground truth (top right), SMAA (bottom left), SMAA + geometric edges (bottom right).
+// Every collage is 2 columns, 3 rows: aliased | ground truth, SMAA | SMAA + geometric, colour edges | luma + strict colour edges.
 // Serves the repo root from a throwaway local server (the page needs a secure context, which
 // localhost is, and fetches the real shaders from mods/smaa/res), then shuts it down.
 // Options default to SMAA's reference values: threshold=0.10 localContrast=2.0 maxSteps=16, and
@@ -50,14 +50,20 @@ const server = http.createServer((req, res) => {
   page.on('pageerror', (e) => console.log('[pageerror]', e.message));
   await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
   await page.goto('http://localhost:' + server.address().port + '/tools/smaa_harness/page.html');
-  const r = await page.evaluate(([d, o, c]) => window.run(d, o, c), [data, opts, crops]);
+  const zones = {
+    A: [['light wall', [0, 0, 170, 384]], ['grey wall', [170, 0, 340, 230]], ['black wall', [170, 230, 340, 384]], ['green wall', [340, 0, 512, 384]]],
+    // Approximate horizontal bands: sky/hills/tree top, house/fence/grass band, receding ground.
+    B: [['top (sky, hills, wires)', [0, 0, 512, 165]], ['middle (house, fence, grass)', [0, 165, 512, 265]], ['bottom (ground, path)', [0, 265, 512, 384]]],
+  };
+  const r = await page.evaluate(([d, o, c, z]) => window.run(d, o, c, z), [data, opts, crops, zones]);
   for (const [name, url] of Object.entries(r.files)) fs.writeFileSync(path.join(outDir, name), Buffer.from(url.split(',')[1], 'base64'));
   if (r.errors.length) console.log('GPU errors:', r.errors);
   console.log('options', JSON.stringify(opts));
-  console.log('error vs the 16x16 ground truth: mean (0-255 levels); pixels off by >8 / >32 levels');
-  console.log('scene            mean      >8     >32');
-  for (const m of r.metrics) for (const [label, s] of [['aliased', m.aliased], ['SMAA', m.smaa], ['SMAA+geometric', m.geo]]) {
-    console.log((m.scene + ' ' + label).padEnd(18) + s.mae.toFixed(3).padStart(6) + String(s.over8).padStart(8) + String(s.over32).padStart(8));
+  console.log('error vs the 16x16 ground truth. Each cell: mean error (0-255) / % of pixels off by >8 / % off by >32. Lower is better.');
+  const cols = [['aliased', 'aliased'], ['smaa', 'SMAA'], ['geo', 'SMAA+geo'], ['colour', 'colour'], ['union', 'luma+col']];
+  console.log('zone'.padEnd(34) + cols.map(([, l]) => l.padStart(19)).join(''));
+  for (const m of r.metrics) {
+    console.log((m.scene + ' ' + m.zone).padEnd(34) + cols.map(([k]) => (m[k].mae.toFixed(2) + ' / ' + m[k].over8.toFixed(1) + ' / ' + m[k].over32.toFixed(1)).padStart(19)).join(''));
   }
   await browser.close();
   server.close();

@@ -29,7 +29,40 @@ async function makeRunner(opts) {
   const U = GPUTextureUsage;
   const mk = (format, usage) => device.createTexture({ size: [W, H], format, usage });
   const mod = (code) => device.createShaderModule({ code });
-  const edgePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(edgeSrc), entryPoint: 'edge_detection' } });
+  // Edge-detector variants for comparison. 'luma' is the mod's shader, untouched. The others replace
+  // only its luma block (between the two marker comments) and keep everything after it.
+  const A = edgeSrc.indexOf('    // --- Luma edges (reference SMAA) ---'), B = edgeSrc.indexOf('    var edges = luma_edges;');
+  if (A < 0 || B < 0) throw new Error('edge_detection.wgsl changed: update the variant patcher');
+  const cdeltaFn = `
+fn cdelta(a: vec2i, b: vec2i, dims: vec2u) -> f32 {
+    let ca = textureLoad(scene_color, clamp_coord(a, dims), 0i).rgb;
+    let cb = textureLoad(scene_color, clamp_coord(b, dims), 0i).rgb;
+    return max(max(abs(ca.r - cb.r), abs(ca.g - cb.g)), abs(ca.b - cb.b));
+}
+`;
+  // Colour edges: the largest per-channel step replaces the luma step, with the same local-contrast rule.
+  const colourBlock = (thr, name) => `
+    var ${name}: vec2f;
+    {
+        let dl = vec2f(cdelta(p, p + vec2i(-1i, 0i), dims), cdelta(p, p + vec2i(0i, -1i), dims));
+        let dr = vec2f(cdelta(p, p + vec2i(1i, 0i), dims), cdelta(p, p + vec2i(0i, 1i), dims));
+        let d2 = vec2f(cdelta(p + vec2i(-1i, 0i), p + vec2i(-2i, 0i), dims), cdelta(p + vec2i(0i, -1i), p + vec2i(0i, -2i), dims));
+        let m = max(max(dl, dr), d2);
+        let fd = max(m.x, m.y);
+        ${name} = step(vec2f(${thr}), dl) * step(vec2f(fd), uniforms.local_contrast_factor * dl);
+    }
+`;
+  const lumaOnly = edgeSrc.slice(A, B);
+  const patch = (block) => edgeSrc.slice(0, edgeSrc.indexOf('@compute')) + cdeltaFn + edgeSrc.slice(edgeSrc.indexOf('@compute'), A) + block;
+  const srcs = {
+    luma: edgeSrc,
+    colour: patch(colourBlock('uniforms.threshold', 'luma_edges')) + edgeSrc.slice(B),
+    // Union: the mod's luma edges, plus colour edges that pass a stricter threshold (2.5x).
+    union: patch(lumaOnly + colourBlock('(uniforms.threshold * 2.5)', 'colour_edges') +
+      '    luma_edges = max(luma_edges, colour_edges);\n') + edgeSrc.slice(B),
+  };
+  const edgePipes = {};
+  for (const [k, v] of Object.entries(srcs)) edgePipes[k] = device.createComputePipeline({ layout: 'auto', compute: { module: mod(v), entryPoint: 'edge_detection' } });
   const weightPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(weightSrc), entryPoint: 'blend_weights' } });
   const blendMod = mod(blendSrc);
   const drawPipe = device.createRenderPipeline({
@@ -51,7 +84,8 @@ async function makeRunner(opts) {
     return buf;
   };
 
-  return async function smaa(scene, useGeo) {
+  return async function smaa(scene, variant, useGeo) {
+    const edgePipe = edgePipes[variant];
     const color = mk('rgba8unorm', U.TEXTURE_BINDING | U.COPY_DST | U.COPY_SRC);
     const normal = mk('rgb10a2unorm', U.TEXTURE_BINDING | U.COPY_DST);
     const depth = mk('r32float', U.TEXTURE_BINDING | U.COPY_DST);
@@ -90,14 +124,15 @@ async function makeRunner(opts) {
   };
 }
 
-// Mean absolute error vs the ground truth (0-255, per channel average) and pixels off by more than 8.
-function score(a, truth) {
-  let sum = 0, over8 = 0, over32 = 0;
-  for (let i = 0; i < W * H; i++) {
-    const o = i * 4, d = (Math.abs(a[o] - truth[o]) + Math.abs(a[o + 1] - truth[o + 1]) + Math.abs(a[o + 2] - truth[o + 2])) / 3;
-    sum += d; if (d > 8) over8++; if (d > 32) over32++;
+// Error vs the ground truth over a rectangle [x0,y0,x1,y1): mean absolute error (0-255 levels, average
+// of R, G, B), and the share of pixels off by more than 8 and by more than 32 levels.
+function score(a, truth, [x0, y0, x1, y1]) {
+  let sum = 0, over8 = 0, over32 = 0, n = 0;
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+    const o = (y * W + x) * 4, d = (Math.abs(a[o] - truth[o]) + Math.abs(a[o + 1] - truth[o + 1]) + Math.abs(a[o + 2] - truth[o + 2])) / 3;
+    sum += d; n++; if (d > 8) over8++; if (d > 32) over32++;
   }
-  return { mae: sum / (W * H), over8, over32 };
+  return { mae: sum / n, over8: 100 * over8 / n, over32: 100 * over32 / n };
 }
 
 function crop(rgba, [cx, cy, cw, ch], zoom) {
@@ -108,11 +143,11 @@ function crop(rgba, [cx, cy, cw, ch], zoom) {
   g.drawImage(src, cx, cy, cw, ch, 0, 0, cw * zoom, ch * zoom);
   return dst;
 }
-// 2x2: top left aliased, top right ground truth, bottom left SMAA, bottom right SMAA + geometric edges.
+// 2 columns: aliased | ground truth, SMAA | SMAA + geometric, colour edges | luma + strict colour edges.
 function collage(panels, region, zoom) {
   const pad = 6, lab = 20, [, , cw, ch] = region, pw = cw * zoom, ph = ch * zoom + lab;
   const c = document.createElement('canvas');
-  c.width = 2 * pw + 3 * pad; c.height = 2 * ph + 3 * pad;
+  c.width = 2 * pw + 3 * pad; c.height = Math.ceil(panels.length / 2) * ph + (Math.ceil(panels.length / 2) + 1) * pad;
   const g = c.getContext('2d'); g.fillStyle = '#333'; g.fillRect(0, 0, c.width, c.height);
   g.font = '14px sans-serif'; g.fillStyle = '#fff';
   panels.forEach(([label, rgba], i) => {
@@ -123,16 +158,23 @@ function collage(panels, region, zoom) {
   return c.toDataURL('image/png');
 }
 
-window.run = async (data, opts, crops) => {
+window.run = async (data, opts, crops, zones) => {
   const run = await makeRunner(opts);
   const files = {}, metrics = [], errors = [];
   for (const name of Object.keys(data)) {
     const scene = { colour: b64(data[name].colour), nrm: new Uint32Array(b64(data[name].nrm).buffer), depth: new Float32Array(b64(data[name].depth).buffer) };
     const truth = await loadPng('/tools/smaa_harness/testdata/ground-truth/' + name + '-16x.png');
-    const a = await run(scene, false), b = await run(scene, true);
-    errors.push(...a.errors, ...b.errors);
-    metrics.push({ scene: name, aliased: score(scene.colour, truth), smaa: score(a.rgba, truth), geo: score(b.rgba, truth) });
-    const panels = [['1 aliased', scene.colour], ['2 ground truth (16x16)', truth], ['3 SMAA', a.rgba], ['4 SMAA + geometric edges', b.rgba]];
+    const outs = { aliased: scene.colour };
+    for (const [key, variant, geo] of [['smaa', 'luma', false], ['geo', 'luma', true], ['colour', 'colour', false], ['union', 'union', false]]) {
+      const r = await run(scene, variant, geo); errors.push(...r.errors); outs[key] = r.rgba;
+    }
+    for (const [zname, rect] of [['whole scene', [0, 0, W, H]], ...zones[name]]) {
+      const m = { scene: name, zone: zname, area: (rect[2] - rect[0]) * (rect[3] - rect[1]) };
+      for (const k of Object.keys(outs)) m[k] = score(outs[k], truth, rect);
+      metrics.push(m);
+    }
+    const panels = [['1 aliased', outs.aliased], ['2 ground truth (16x16)', truth], ['3 SMAA (luma edges)', outs.smaa],
+      ['4 SMAA + geometric edges', outs.geo], ['5 colour edges (max channel step)', outs.colour], ['6 luma + strict colour edges', outs.union]];
     files[name + '-full.png'] = collage(panels, [0, 0, W, H], 1);
     for (const [cname, rect, zoom] of (crops[name] || [])) files[name + '-' + cname + '.png'] = collage(panels, rect, zoom);
   }
