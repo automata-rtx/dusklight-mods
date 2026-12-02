@@ -108,17 +108,17 @@ function crop(rgba, [cx, cy, cw, ch], zoom) {
   g.drawImage(src, cx, cy, cw, ch, 0, 0, cw * zoom, ch * zoom);
   return dst;
 }
-// Left to right: aliased, ground truth, SMAA, SMAA + geometric edges.
+// 2x2: top left aliased, top right ground truth, bottom left SMAA, bottom right SMAA + geometric edges.
 function collage(panels, region, zoom) {
-  const pad = 6, lab = 22, [, , cw, ch] = region;
+  const pad = 6, lab = 20, [, , cw, ch] = region, pw = cw * zoom, ph = ch * zoom + lab;
   const c = document.createElement('canvas');
-  c.width = panels.length * (cw * zoom + pad) + pad; c.height = ch * zoom + lab + pad;
+  c.width = 2 * pw + 3 * pad; c.height = 2 * ph + 3 * pad;
   const g = c.getContext('2d'); g.fillStyle = '#333'; g.fillRect(0, 0, c.width, c.height);
   g.font = '14px sans-serif'; g.fillStyle = '#fff';
   panels.forEach(([label, rgba], i) => {
-    const x = pad + i * (cw * zoom + pad);
-    g.fillText(label, x, 15);
-    g.drawImage(crop(rgba, region, zoom), x, lab);
+    const x = pad + (i % 2) * (pw + pad), y = pad + Math.floor(i / 2) * (ph + pad);
+    g.fillText(label, x, y + 14);
+    g.drawImage(crop(rgba, region, zoom), x, y + lab);
   });
   return c.toDataURL('image/png');
 }

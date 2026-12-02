@@ -3,7 +3,7 @@
 //
 //   NODE_PATH=$(npm root -g) node tools/smaa_harness/run.js <out-dir> [key=value ...] [crop=Scene:name:x,y,w,h,zoom ...]
 //
-// Left to right in every collage: aliased render, ground truth, SMAA, SMAA + geometric edges.
+// Every collage is 2x2: aliased (top left), ground truth (top right), SMAA (bottom left), SMAA + geometric edges (bottom right).
 // Serves the repo root from a throwaway local server (the page needs a secure context, which
 // localhost is, and fetches the real shaders from mods/smaa/res), then shuts it down.
 // Options default to SMAA's reference values: threshold=0.10 localContrast=2.0 maxSteps=16, and
