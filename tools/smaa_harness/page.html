@@ -192,7 +192,9 @@ window.sweep = async (data, opts, configs, zones) => {
     const scene = { colour: b64(data[name].colour), nrm: new Uint32Array(b64(data[name].nrm).buffer), depth: new Float32Array(b64(data[name].depth).buffer) };
     const truth = await loadPng('/tools/smaa_harness/testdata/ground-truth/' + name + '-16x.png');
     for (const [i, c] of configs.entries()) {
+      const t0 = performance.now();
       const r = await run(scene, c.flags, 0, c.kind || 'luma', c.over);
+      rows[i].ms = (rows[i].ms || 0) + performance.now() - t0;
       rows[i].scores[name + ' whole'] = score(r.rgba, truth, [0, 0, W, H]).mae;
       for (const [zn, rect] of zones[name]) rows[i].scores[name + ' ' + zn] = score(r.rgba, truth, rect).mae;
     }
