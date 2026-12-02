@@ -90,12 +90,13 @@ const sineWire = (x0, y0, zw, amp, period, xa, xb, r, albedo) => ({
   }, albedo });
 
 // ---------------------------------------------------------------- ray tracer --------------
-function render(scene) {
-  const colour = new Uint8Array(W * H * 4), nrm = new Uint32Array(W * H), depth = new Float32Array(W * H);
-  const q10 = (v) => cl(Math.round((v * 0.5 + 0.5) * 1023), 0, 1023);
-  const col = (a, x, y, z, nx, ny, nz) => (typeof a === 'function' ? a(x, y, z, nx, ny, nz) : a);
-  for (let py = 0; py < H; py++) for (let px = 0; px < W; px++) {
-    const rx = (px + 0.5 - scene.cx) / F, ry = -(py + 0.5 - scene.cy) / F;
+const q10 = (v) => cl(Math.round((v * 0.5 + 0.5) * 1023), 0, 1023);
+const col = (a, x, y, z, nx, ny, nz) => (typeof a === 'function' ? a(x, y, z, nx, ny, nz) : a);
+
+// Trace one ray through the sample position (sx, sy), in pixel units (a pixel centre is
+// (px + 0.5, py + 0.5)). Returns { sky, c: lit colour 0..1, n, z: view-space depth (0 for sky) }.
+function trace(scene, sx, sy) {
+    const rx = (sx - scene.cx) / F, ry = -(sy - scene.cy) / F;
     const inv = 1 / Math.sqrt(rx * rx + ry * ry + 1), dx = rx * inv, dy = ry * inv, dz = -inv;
     const pixPerS = inv / F; // world size of one pixel per unit of ray distance
     let best = Infinity, hitPlane = null, hitPrim = null;
@@ -117,12 +118,7 @@ function render(scene) {
         s += Math.max(d * 0.92, 0.02 * pix);
       }
     }
-    const o = py * W + px;
-    if (!isFinite(best)) {
-      const c = scene.sky(px, py);
-      colour.set([Math.round(c[0] * 255), Math.round(c[1] * 255), Math.round(c[2] * 255), 255], o * 4);
-      nrm[o] = 0; depth[o] = 0; continue;
-    }
+    if (!isFinite(best)) return { sky: true, c: scene.sky(sx - 0.5, sy - 0.5), n: null, z: 0 };
     const x = dx * best, y = dy * best, z = dz * best;
     let n;
     if (hitPlane) n = hitPlane.n;
@@ -133,11 +129,38 @@ function render(scene) {
     }
     const alb = col((hitPlane || hitPrim).albedo, x, y, z, n[0], n[1], n[2]);
     const k = 0.45 + 0.55 * Math.max(0, n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2]);
-    colour.set([Math.round(cl(alb[0] * k, 0, 1) * 255), Math.round(cl(alb[1] * k, 0, 1) * 255), Math.round(cl(alb[2] * k, 0, 1) * 255), 255], o * 4);
-    nrm[o] = (q10(n[0]) | (q10(n[1]) << 10) | (q10(n[2]) << 20) | (3 << 30)) >>> 0;
-    depth[o] = NEAR / -z; // reversed-Z: view-space distance along -Z, near = large
+    return { sky: false, c: [cl(alb[0] * k, 0, 1), cl(alb[1] * k, 0, 1), cl(alb[2] * k, 0, 1)], n, z: -z };
+}
+
+const byte = (v) => Math.round(cl(v, 0, 1) * 255);
+
+// The game's frame: one sample per pixel, at the pixel centre. No antialiasing.
+function render(scene) {
+  const colour = new Uint8Array(W * H * 4), nrm = new Uint32Array(W * H), depth = new Float32Array(W * H);
+  for (let py = 0; py < H; py++) for (let px = 0; px < W; px++) {
+    const t = trace(scene, px + 0.5, py + 0.5), o = py * W + px;
+    colour.set([byte(t.c[0]), byte(t.c[1]), byte(t.c[2]), 255], o * 4);
+    if (t.sky) { nrm[o] = 0; depth[o] = 0; continue; }
+    nrm[o] = (q10(t.n[0]) | (q10(t.n[1]) << 10) | (q10(t.n[2]) << 20) | (3 << 30)) >>> 0;
+    depth[o] = NEAR / t.z; // reversed-Z: view-space distance along -Z, near = large
   }
   return { colour, nrm, depth };
+}
+
+// Ground truth for antialiasing: each pixel is the plain average of an ss x ss regular grid of
+// samples inside it (a box filter over the pixel's area, in gamma space, which is the space the
+// game and SMAA blend in). Returns RGBA8 at the original resolution; ss = 1 equals render().
+function renderReference(scene, ss) {
+  const out = new Uint8Array(W * H * 4), n = ss * ss;
+  for (let py = 0; py < H; py++) for (let px = 0; px < W; px++) {
+    let r = 0, g = 0, b = 0;
+    for (let j = 0; j < ss; j++) for (let i = 0; i < ss; i++) {
+      const c = trace(scene, px + (i + 0.5) / ss, py + (j + 0.5) / ss).c;
+      r += c[0]; g += c[1]; b += c[2];
+    }
+    out.set([byte(r / n), byte(g / n), byte(b / n), 255], (py * W + px) * 4);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- scene A: the chart ------
@@ -279,7 +302,7 @@ function visuals(r) {
   return { nv, dv, zmin, zmax };
 }
 
-module.exports = { W, H, NEAR, sceneA, sceneB, render, visuals };
+module.exports = { W, H, NEAR, sceneA, sceneB, render, renderReference, visuals, png, zoomed };
 
 if (require.main === module) {
   const out = process.argv[2];
