@@ -67,8 +67,8 @@ and `docs/authored_normals.md` (the normal buffer), `docs/japanese-naming.md` (g
   "Changing GX state on top of a display list").
 - **The replay measures the game's fog (since 2.5.0).** It runs in every deferring frame, keeps
   each draw's own fog, and stamps the draw colour (0, marker, slot) and fog colour (1, marker,
-  slot), so aurora's shader writes the fog amount into red. The markers (80 measured, 176 flat) and slot codes
-  are mirrored in `fog.wgsl` `read_stamp`. During the replay the game's `GXSetFog` calls pass
+  slot), so aurora's shader writes the fog amount into red. The markers (80 measured, 176 flat)
+  and slot codes are mirrored in `fog.wgsl` `read_stamp`. During the replay the game's `GXSetFog` calls pass
   through; one `GXSetFog(GX_FOG_NONE)` at its end restores the frame's state.
 - **The replay leaves no trace.** Each stamped draw's own display lists are re-issued after it
   (`restore_packet_state`), nothing is reset at the end (no `J3DSys::reinitGX`), and the GX viewport
