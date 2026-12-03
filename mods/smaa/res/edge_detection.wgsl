@@ -4,13 +4,16 @@
 // Also writes 0 to BlendTex at every pixel. Pass 2 writes only the edge pixels, so this stands in
 // for a separate clear pass.
 //
-// Two detectors, unioned:
-//   - Luma: the reference SMAA luma edge detector with local contrast adaptation, reimplemented
-//     from the MIT reference (iryoku/smaa). Catches shading, texture and alpha-test edges.
-//   - Geometric (flags bit 0; set only when the normal and depth snapshots both exist and the
-//     option is on): the angle between neighbouring authored normals, plus a relative raw-depth
-//     step. Catches silhouettes and creases (surfaces meeting at an angle with continuous depth)
-//     that luma misses on TP's flat-shaded art.
+// Detectors, unioned:
+//   - Colour step (the reference SMAA luma or colour detector, with local contrast adaptation,
+//     reimplemented from the MIT reference, iryoku/smaa). Flags bit 3 picks the step: off = luma
+//     step, on = the largest per-channel step, which also sees edges between colours of equal
+//     brightness (red against green). Catches shading, texture and alpha-test edges.
+//   - Depth (flags bit 0): a relative raw-depth step. Catches silhouettes.
+//   - Normal (flags bit 4): the angle between neighbouring authored normals. Catches creases and
+//     can fire inside thin curved objects, where it hurt more than it helped in the test harness.
+//     The host sets bits 0 and 4 only when the depth and normal snapshots exist and the options
+//     are on.
 //
 // Inputs: depth is raw reversed-Z (1 = near, sky = 0). normal_tex holds the game's authored
 // view-space normal encoded xyz * 0.5 + 0.5; alpha is validity (1 = valid normal, 0 = none).
@@ -44,15 +47,33 @@ struct Uniforms {
 @group(0) @binding(5) var depth_tex: texture_2d<f32>;
 
 const LUMA = vec3f(0.2126, 0.7152, 0.0722);
-// Luma steps smaller than this carry no usable bright/dark side (see the polarity written at the end).
+// Steps smaller than this carry no usable bright/dark side (see the polarity written at the end).
 const POLARITY_MIN_STEP = 0.02;
+
+const FLAG_DEPTH_EDGES = 1u;
+const FLAG_COLOUR_EDGES = 8u;
+const FLAG_NORMAL_EDGES = 16u;
 
 fn clamp_coord(p: vec2i, dims: vec2u) -> vec2i {
     return clamp(p, vec2i(0i), vec2i(dims) - vec2i(1i));
 }
 
-fn load_luma(p: vec2i, dims: vec2u) -> f32 {
-    return dot(textureLoad(scene_color, clamp_coord(p, dims), 0i).rgb, LUMA);
+fn load_rgb(p: vec2i, dims: vec2u) -> vec3f {
+    return textureLoad(scene_color, clamp_coord(p, dims), 0i).rgb;
+}
+
+// The signed step a - b: the luma difference, or (colour mode) the difference of whichever channel
+// changes most. Its sign says which of the two pixels is brighter.
+fn signed_step(a: vec3f, b: vec3f, colour: bool) -> f32 {
+    let d = a - b;
+    if (!colour) {
+        return dot(d, LUMA);
+    }
+    let m = abs(d);
+    if (m.r >= m.g && m.r >= m.b) {
+        return d.r;
+    }
+    return select(d.b, d.g, m.g >= m.b);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -66,33 +87,51 @@ fn edge_detection(@builtin(global_invocation_id) gid: vec3u) {
     // Clear this pixel's blend weights; pass 2 overwrites only the edge pixels.
     textureStore(blend_clear_out, p, vec4f(0.0));
 
-    // --- Luma edges (reference SMAA) ---
-    let L = load_luma(p, dims);
-    let Lleft = load_luma(p + vec2i(-1i, 0i), dims);
-    let Ltop = load_luma(p + vec2i(0i, -1i), dims);
+    let colour = (uniforms.flags & FLAG_COLOUR_EDGES) != 0u;
 
-    var delta_lt = abs(L - vec2f(Lleft, Ltop));
+    // --- Colour / luma edges (reference SMAA) ---
+    let C = load_rgb(p, dims);
+    let Cleft = load_rgb(p + vec2i(-1i, 0i), dims);
+    let Ctop = load_rgb(p + vec2i(0i, -1i), dims);
+
+    let signed_lt = vec2f(signed_step(C, Cleft, colour), signed_step(C, Ctop, colour));
+    let delta_lt = abs(signed_lt);
     var luma_edges = step(vec2f(uniforms.threshold), delta_lt);
 
-    // Local contrast adaptation: drop an edge whose luma step is less than 1/local_contrast_factor
-    // of the largest step on this pixel's four boundaries and the boundaries one further left and
-    // up. Stops doubled edges inside high-contrast texture. Reference SMAA skips this when no edge
-    // fired; here it always runs.
-    let Lright = load_luma(p + vec2i(1i, 0i), dims);
-    let Lbottom = load_luma(p + vec2i(0i, 1i), dims);
-    let delta_rb = abs(L - vec2f(Lright, Lbottom));
+    // Local contrast adaptation: drop an edge whose step is less than 1/local_contrast_factor of the
+    // largest step on this pixel's four boundaries and the boundaries one further left and up. Stops
+    // doubled edges inside high-contrast texture. Reference SMAA skips this when no edge fired; here
+    // it always runs.
+    let Cright = load_rgb(p + vec2i(1i, 0i), dims);
+    let Cbottom = load_rgb(p + vec2i(0i, 1i), dims);
+    let delta_rb = vec2f(abs(signed_step(C, Cright, colour)), abs(signed_step(C, Cbottom, colour)));
     var max_delta = max(delta_lt, delta_rb);
-    let Lleftleft = load_luma(p + vec2i(-2i, 0i), dims);
-    let Ltoptop = load_luma(p + vec2i(0i, -2i), dims);
-    let delta_2 = abs(vec2f(Lleft, Ltop) - vec2f(Lleftleft, Ltoptop));
+    let Cleftleft = load_rgb(p + vec2i(-2i, 0i), dims);
+    let Ctoptop = load_rgb(p + vec2i(0i, -2i), dims);
+    let delta_2 = vec2f(abs(signed_step(Cleft, Cleftleft, colour)), abs(signed_step(Ctop, Ctoptop, colour)));
     max_delta = max(max_delta, delta_2);
     let final_delta = max(max_delta.x, max_delta.y);
     luma_edges = luma_edges * step(vec2f(final_delta), uniforms.local_contrast_factor * delta_lt);
 
     var edges = luma_edges;
 
-    // --- Geometric edges (authored normals + depth) ---
-    if ((uniforms.flags & 1u) != 0u) {
+    // --- Depth edges ---
+    if ((uniforms.flags & FLAG_DEPTH_EDGES) != 0u) {
+        // Relative raw-depth step: |difference| / the larger raw depth (the nearer one, in
+        // reversed-Z). Sky next to sky gives 0; sky next to geometry gives 1.
+        let ddims = textureDimensions(depth_tex);
+        let dc = textureLoad(depth_tex, clamp_coord(p, ddims), 0i).r;
+        let dl = textureLoad(depth_tex, clamp_coord(p + vec2i(-1i, 0i), ddims), 0i).r;
+        let dt = textureLoad(depth_tex, clamp_coord(p + vec2i(0i, -1i), ddims), 0i).r;
+        let eps = 1.0e-5;
+        let depth_delta = vec2f(
+            abs(dc - dl) / max(max(dc, dl), eps),
+            abs(dc - dt) / max(max(dc, dt), eps));
+        edges = max(edges, step(vec2f(uniforms.depth_threshold), depth_delta));
+    }
+
+    // --- Normal edges (authored normals) ---
+    if ((uniforms.flags & FLAG_NORMAL_EDGES) != 0u) {
         let ndims = textureDimensions(normal_tex);
         let nc = textureLoad(normal_tex, clamp_coord(p, ndims), 0i);
         let nl = textureLoad(normal_tex, clamp_coord(p + vec2i(-1i, 0i), ndims), 0i);
@@ -113,30 +152,14 @@ fn edge_detection(@builtin(global_invocation_id) gid: vec3u) {
         let normal_delta = vec2f(
             select(0.0, 1.0 - dot(dc_n, dl_n), valid_l),
             select(0.0, 1.0 - dot(dc_n, dt_n), valid_t));
-
-        // Relative raw-depth step: |difference| / the larger raw depth (the nearer one, in
-        // reversed-Z). Sky next to sky gives 0; sky next to geometry gives 1.
-        let ddims = textureDimensions(depth_tex);
-        let dc = textureLoad(depth_tex, clamp_coord(p, ddims), 0i).r;
-        let dl = textureLoad(depth_tex, clamp_coord(p + vec2i(-1i, 0i), ddims), 0i).r;
-        let dt = textureLoad(depth_tex, clamp_coord(p + vec2i(0i, -1i), ddims), 0i).r;
-        let eps = 1.0e-5;
-        let depth_delta = vec2f(
-            abs(dc - dl) / max(max(dc, dl), eps),
-            abs(dc - dt) / max(max(dc, dt), eps));
-
-        let geo_edges = max(
-            step(vec2f(uniforms.normal_threshold), normal_delta),
-            step(vec2f(uniforms.depth_threshold), depth_delta));
-        edges = max(edges, geo_edges);
+        edges = max(edges, step(vec2f(uniforms.normal_threshold), normal_delta));
     }
 
     // Which side of each boundary is brighter, for the blend-weight pass's thin-line handling
     // (flags bit 1): 1 = this pixel is brighter than its left (.z) or top (.w) neighbour, 0 = darker,
-    // 0.5 = no clear luma step (geometric edges), which matches either side. Written even where there
-    // is no edge; pass 2 only reads it on edge pixels.
-    let signed_lt = vec2f(L - Lleft, L - Ltop);
-    let polarity = select(select(vec2f(0.0), vec2f(1.0), signed_lt > vec2f(0.0)), vec2f(0.5), abs(signed_lt) < vec2f(POLARITY_MIN_STEP));
+    // 0.5 = no clear step (a depth or normal edge between similar colours), which matches either side.
+    // Written even where there is no edge; pass 2 only reads it on edge pixels.
+    let polarity = select(select(vec2f(0.0), vec2f(1.0), signed_lt > vec2f(0.0)), vec2f(0.5), delta_lt < vec2f(POLARITY_MIN_STEP));
 
     textureStore(edges_out, p, vec4f(edges, polarity));
 }

@@ -3,8 +3,9 @@
 //
 // Runs once per frame at GFX_STAGE_SCENE_AFTER_OPAQUE, before the game's translucency and bloom,
 // so those effects work on antialiased geometry. Three passes:
-//   1. edge detection (compute)   luma edges (reference SMAA) unioned with geometric edges from
-//                                 the authored view-space normals and depth. Also zeroes BlendTex.
+//   1. edge detection (compute)   luma or colour edges (reference SMAA) unioned with depth edges and
+//                                 optionally normal edges (authored view-space normals). Also
+//                                 zeroes BlendTex.
 //   2. blend weights (compute)    edge pixels in each 16x16 workgroup are compacted into
 //                                 contiguous threads (the CMAA2 idea), then each one searches
 //                                 its edge run and gets an analytic coverage weight.
@@ -46,14 +47,16 @@ IMPORT_SERVICE(ResourceService, svc_resource);
 IMPORT_SERVICE(UiService, svc_ui);
 IMPORT_SERVICE(GfxService, svc_gfx);
 // No other mod is imported: the normals come from the same resolve_pass as colour and depth. When
-// they are unavailable (compatibility renderers, MSAA on), geometric edges turn off and SMAA runs
-// on its luma detector alone, as reference SMAA does.
+// they are unavailable (compatibility renderers, MSAA on), normal edges turn off and SMAA runs on
+// the colour or luma detector and depth edges.
 
 namespace {
 
 ConfigVarHandle g_cvarEnabled = 0;
 ConfigVarHandle g_cvarEdgeThreshold = 0;
 ConfigVarHandle g_cvarUseNormalEdges = 0;
+ConfigVarHandle g_cvarUseDepthEdges = 0;
+ConfigVarHandle g_cvarColourEdges = 0;
 ConfigVarHandle g_cvarThinLines = 0;
 ConfigVarHandle g_cvarDiagonals = 0;
 ConfigVarHandle g_cvarNormalThreshold = 0;
@@ -90,7 +93,7 @@ std::atomic<bool> g_chainExecuted{false};
 bool g_loggedChain = false;
 bool g_warnedNoColor = false;
 
-// When geometric edges are unavailable SMAA logs one INFO line saying why; luma-only SMAA otherwise
+// When normal or depth edges are unavailable SMAA logs one INFO line saying why; SMAA otherwise
 // just looks weaker than expected. Possible causes: MSAA is on (aurora creates the normal buffer
 // only when msaaSamples == 1; this game build never enables MSAA, the check is for builds that do),
 // a compatibility renderer (D3D11 / OpenGL ES, no WebGPU core features), or no depth snapshot.
@@ -132,7 +135,7 @@ struct SmaaUniforms {
     float local_contrast_factor; // 1.0..4.0
     float blend_strength;        // weight multiplier, 0..1.5
     float corner_rounding;       // reserved: always 0, read by no shader
-    uint32_t flags;              // bit 0 geometric edges, bit 1 thin-line handling, bit 2 diagonals
+    uint32_t flags;              // bit 0 depth edges, 1 thin lines, 2 diagonals, 3 colour edges, 4 normal edges
     uint32_t debug_view;         // 0 off, 1 edges, 2 blend weights
     float _pad0;
     float _pad1;
@@ -143,7 +146,7 @@ static_assert(sizeof(SmaaUniforms) % 16 == 0);
 
 struct ComputePayload {
     WGPUTextureView sceneColor;
-    // When geometric edges are off, the next two hold the colour view as a stand-in.
+    // When normal or depth edges are off, those two hold the colour view as a stand-in.
     WGPUTextureView normal; // authored view-space normal snapshot, alpha = validity
     WGPUTextureView depth;  // raw reversed-Z depth snapshot
     WGPUTextureView edges;
@@ -486,7 +489,11 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     GfxResolveDesc resolveDesc = GFX_RESOLVE_DESC_INIT;
     resolveDesc.color = true;
     resolveDesc.depth = true;
-    gfx_compat::request_normal(resolveDesc, true);
+    // Normals are only requested while Normal Edges is on: the request adds a second colour attachment
+    // to the scene pass, and the snapshot latches (the first request returns null; see below).
+    const bool wantNormalEdges = get_bool_option(g_cvarUseNormalEdges, false);
+    const bool wantDepthEdges = get_bool_option(g_cvarUseDepthEdges, true);
+    gfx_compat::request_normal(resolveDesc, wantNormalEdges);
     GfxResolvedTargets resolved = GFX_RESOLVED_TARGETS_INIT;
     if (svc_gfx->resolve_pass(mod_ctx, &resolveDesc, &resolved) != MOD_OK ||
         resolved.color == nullptr) {
@@ -502,33 +509,34 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
         return;
     }
 
-    // Geometric edges need both the normal snapshot (creases) and the depth snapshot (silhouettes).
-    // Either can be missing: normals during the latch frames or on a renderer that cannot provide
-    // them, depth where aurora cannot snapshot it. Then geometric edges are off and SMAA runs on
-    // luma edges only, picking the normals up by itself once they arrive. The grace counter below
-    // only delays the one-time log (see kNormalLatchGraceFrames).
+    // Depth edges need the depth snapshot, normal edges the normal snapshot. Either can be missing:
+    // normals during the latch frames or on a renderer that cannot provide them, depth where aurora
+    // cannot snapshot it. Then that detector is off and SMAA runs on the rest, picking the normals up
+    // by itself once they arrive. The grace counter below only delays the one-time log (see
+    // kNormalLatchGraceFrames).
     const WGPUTextureView sceneNormalView = gfx_compat::resolved_normal(resolved);
-    const bool haveGeometry = sceneNormalView != nullptr && resolved.depth != nullptr;
-    const bool useNormalEdges = haveGeometry && get_bool_option(g_cvarUseNormalEdges, true);
-    if (haveGeometry) {
+    const bool useNormalEdges = wantNormalEdges && sceneNormalView != nullptr;
+    const bool useDepthEdges = wantDepthEdges && resolved.depth != nullptr;
+    const bool missingGeometry = (wantNormalEdges && sceneNormalView == nullptr) ||
+        (wantDepthEdges && resolved.depth == nullptr);
+    if (!missingGeometry) {
         g_normalWaitFrames = 0;
     } else if (!g_loggedNoNormals && ++g_normalWaitFrames > kNormalLatchGraceFrames) {
         g_loggedNoNormals = true;
         GfxDeviceInfo live = GFX_DEVICE_INFO_INIT;
         const uint32_t samples =
             svc_gfx->get_device_info(mod_ctx, &live) == MOD_OK ? live.sample_count : 1u;
-        if (sceneNormalView == nullptr && samples > 1u) {
+        if (wantNormalEdges && sceneNormalView == nullptr && samples > 1u) {
             char msg[192];
             std::snprintf(msg, sizeof(msg),
-                "geometric edge detection off: MSAA is on (%ux) and the scene normal buffer "
-                "requires MSAA off. SMAA is running on luma edges only.",
+                "normal edge detection off: MSAA is on (%ux) and the scene normal buffer "
+                "requires MSAA off.",
                 samples);
             svc_log->info(mod_ctx, msg);
         } else {
-            // Also reached when only the depth snapshot is missing, although the text names normals.
             svc_log->info(mod_ctx,
-                "geometric edge detection off: this renderer provides no scene normals. SMAA is "
-                "running on luma edges only.");
+                "normal or depth edge detection off: this renderer provides no scene normals or "
+                "depth snapshot.");
         }
     }
 
@@ -545,14 +553,16 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
     uniforms.inv_screen_size[1] = 1.0f / uniforms.screen_size[1];
     uniforms.threshold = scaled(g_cvarEdgeThreshold, 20, 5, 20, 0.01f);
     uniforms.normal_threshold = scaled(g_cvarNormalThreshold, 5, 2, 50, 0.01f);
-    uniforms.depth_threshold = scaled(g_cvarDepthThreshold, 20, 1, 200, 0.001f);
+    uniforms.depth_threshold = scaled(g_cvarDepthThreshold, 50, 1, 200, 0.001f);
     uniforms.max_search_steps =
         static_cast<float>(std::clamp<int64_t>(get_int_option(g_cvarMaxSearchSteps, 16), 4, 32));
     uniforms.local_contrast_factor = scaled(g_cvarLocalContrast, 200, 100, 400, 0.01f);
     uniforms.blend_strength = scaled(g_cvarBlendStrength, 100, 0, 150, 0.01f);
     uniforms.corner_rounding = 0.0f; // reserved; corner rounding is not implemented
-    uniforms.flags = (useNormalEdges ? 1u : 0u) | (get_bool_option(g_cvarThinLines, true) ? 2u : 0u) |
-                     (get_bool_option(g_cvarDiagonals, true) ? 4u : 0u);
+    uniforms.flags = (useDepthEdges ? 1u : 0u) | (get_bool_option(g_cvarThinLines, true) ? 2u : 0u) |
+                     (get_bool_option(g_cvarDiagonals, true) ? 4u : 0u) |
+                     (get_bool_option(g_cvarColourEdges, true) ? 8u : 0u) |
+                     (useNormalEdges ? 16u : 0u);
     const uint32_t debugMode =
         static_cast<uint32_t>(std::clamp<int64_t>(get_int_option(g_cvarDebugView, 0), 0, 2));
     uniforms.debug_view = debugMode;
@@ -564,10 +574,11 @@ void on_scene_after_opaque(ModContext*, const GfxStageContext* stageCtx, void*) 
 
     ComputePayload computePayload{};
     computePayload.sceneColor = resolved.color;
-    // The edge shader reads bindings 1 and 5 only when flags bit 0 is set. Otherwise bind the colour
-    // snapshot (also a texture_2d<f32>) in their place so the bind group is always complete.
+    // The edge shader reads binding 1 (normals) only when flags bit 4 is set and binding 5 (depth) only
+    // when bit 0 is set. Otherwise bind the colour snapshot (also a texture_2d<f32>) in their place so
+    // the bind group is always complete.
     computePayload.normal = useNormalEdges ? sceneNormalView : resolved.color;
-    computePayload.depth = useNormalEdges ? resolved.depth : resolved.color;
+    computePayload.depth = useDepthEdges ? resolved.depth : resolved.color;
     computePayload.edges = g_targets.edgesView;
     computePayload.blend = g_targets.blendView;
     computePayload.uniform_offset = uniformRange.offset;
@@ -639,11 +650,12 @@ ModResult build_controls_tab(
 
     svc_ui->pane_add_section(mod_ctx, left, "Edge Detection");
     add_number(left, "Luma Threshold", g_cvarEdgeThreshold,
-        "Luma contrast an edge must reach to be antialiased. Lower catches more edges (softer "
-        "overall, can blur texture detail). 20% is both the default and the maximum.<br/>"
-        "Reference SMAA uses 10%, which is tuned for high-contrast modern rendering; on this "
-        "game's flatter art it treats ordinary texture detail as edges. Geometric Edges below "
-        "catches the silhouettes and creases a lower luma threshold would otherwise be needed for.",
+        "Contrast an edge must reach to be antialiased (brightness, or the largest colour channel "
+        "with Colour Edges on). Lower catches more edges (softer overall, can blur texture "
+        "detail). 20% is both the default and the maximum.<br/>Reference SMAA uses 10%, which is "
+        "tuned for high-contrast modern rendering; on this game's flatter art it treats ordinary "
+        "texture detail as edges. Depth Edges below catches the silhouettes a lower threshold "
+        "would otherwise be needed for.",
         5, 20, 1, nullptr);
     add_number(left, "Local Contrast", g_cvarLocalContrast,
         "Suppresses an edge when a nearby edge is more than this many times stronger (stops "
@@ -657,13 +669,21 @@ ModResult build_controls_tab(
     add_toggle(left, "Diagonal Edges", g_cvarDiagonals,
         "Blends staircase edges near 45 degrees, which the horizontal and vertical search leaves "
         "alone. The blend is a fixed small amount, so it softens diagonals without being exact.");
-    add_toggle(left, "Geometric Edges", g_cvarUseNormalEdges,
-        "Also detect edges from the game's own surface normals and the depth buffer. Catches "
-        "silhouettes and creases where two flat-shaded surfaces have similar brightness. No effect "
-        "if the scene normals are unavailable (the D3D11 and OpenGL ES compatibility renderers "
-        "cannot provide them).");
+    add_toggle(left, "Colour Edges", g_cvarColourEdges,
+        "Detect edges from the largest change in any colour channel instead of brightness alone. "
+        "Catches edges between colours that are equally bright (red against green) that the "
+        "luma test cannot see. On textured surfaces it may soften detail the luma test would have "
+        "left alone; raise the Luma Threshold if so.");
+    add_toggle(left, "Depth Edges", g_cvarUseDepthEdges,
+        "Also detect silhouettes from the depth buffer. Catches the outline of an object against "
+        "a background of similar colour. Needs the depth snapshot.");
+    add_toggle(left, "Normal Edges", g_cvarUseNormalEdges,
+        "Also detect edges from the game's own surface normals. Catches creases where two surfaces "
+        "meet at an angle, but fires inside thin curved objects (rods, wires, grass) and made "
+        "those worse in testing, so it is off by default. Needs the scene normals (the D3D11 and "
+        "OpenGL ES compatibility renderers cannot provide them).");
     add_number(left, "Normal Threshold", g_cvarNormalThreshold,
-        "How sharp a normal difference counts as a geometric edge. The value is angular: 5% is "
+        "How sharp a normal difference counts as a normal edge. The value is angular: 5% is "
         "about an 18 degree crease, 10% about 26 degrees. Lower catches subtler creases; higher "
         "only steep angles.<br/>The default was 10% when this read a normal reconstructed from "
         "depth - that normal is flat per triangle, so every facet boundary on a curved low-poly "
@@ -673,8 +693,9 @@ ModResult build_controls_tab(
         "part of the shading are being antialiased as edges.",
         2, 50, 1, "%");
     add_number(left, "Depth Threshold", g_cvarDepthThreshold,
-        "Relative depth discontinuity that counts as a geometric edge (silhouettes). Lower catches "
-        "more distant silhouettes; higher only sharp foreground steps.",
+        "Relative depth discontinuity that counts as a depth edge (silhouettes), in tenths of a "
+        "percent: 50 is 5%. Lower catches more distant silhouettes; below about 10 it starts "
+        "marking flat ground at a grazing angle. Higher only sharp foreground steps.",
         1, 200, 1, nullptr);
 
     svc_ui->pane_add_section(mod_ctx, left, "Search");
@@ -769,7 +790,9 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     }
 
     if (register_bool_option("effectEnabled", true, g_cvarEnabled, error) != MOD_OK ||
-        register_bool_option("useNormalEdges", true, g_cvarUseNormalEdges, error) != MOD_OK ||
+        register_bool_option("useNormalEdges", false, g_cvarUseNormalEdges, error) != MOD_OK ||
+        register_bool_option("useDepthEdges", true, g_cvarUseDepthEdges, error) != MOD_OK ||
+        register_bool_option("colourEdges", true, g_cvarColourEdges, error) != MOD_OK ||
         register_bool_option("thinLineHandling", true, g_cvarThinLines, error) != MOD_OK ||
         register_bool_option("diagonalEdges", true, g_cvarDiagonals, error) != MOD_OK) {
         return MOD_ERROR;
@@ -780,12 +803,12 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         ConfigVarHandle* handle;
     } intOptions[] = {
         // DEFAULT 20 (= 0.20 luma contrast), the top of the range. Reference SMAA uses 0.10, which
-        // on TP's flat, low-contrast art picks up and softens ordinary texture detail; geometric
-        // edges cover the silhouettes and creases a lower threshold would be needed for. Keep in
+        // on TP's flat, low-contrast art picks up and softens ordinary texture detail; depth edges
+        // cover the silhouettes a lower threshold would be needed for. Keep in
         // step with the fallback in the uniform fill.
         {"edgeThreshold", 20, &g_cvarEdgeThreshold},
         {"normalThreshold", 5, &g_cvarNormalThreshold},
-        {"depthThreshold", 20, &g_cvarDepthThreshold},
+        {"depthThreshold", 50, &g_cvarDepthThreshold},
         {"maxSearchSteps", 16, &g_cvarMaxSearchSteps},
         {"blendStrength", 100, &g_cvarBlendStrength},
         {"localContrast", 200, &g_cvarLocalContrast},
@@ -894,7 +917,7 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
     }
 
     g_cvarEnabled = g_cvarEdgeThreshold = g_cvarUseNormalEdges = g_cvarNormalThreshold = 0;
-    g_cvarThinLines = g_cvarDiagonals = 0;
+    g_cvarThinLines = g_cvarDiagonals = g_cvarUseDepthEdges = g_cvarColourEdges = 0;
     g_cvarDepthThreshold = g_cvarMaxSearchSteps = g_cvarBlendStrength = g_cvarLocalContrast = 0;
     g_cvarDebugView = 0;
     g_computeType = g_drawType = 0;

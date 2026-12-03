@@ -12,9 +12,9 @@ Subpixel morphological antialiasing (SMAA 1x) as a post-process.
 
 It is spatial only: no camera jitter, no motion vectors, no temporal component (see
 [Scope](#scope-and-differences-from-reference-smaa)). Edge detection combines the reference SMAA
-luma detector with **geometric edges** taken from the game's own surface normals and depth, which
-catch silhouettes and creases where two surfaces have little brightness contrast. That matters for
-TP's flat, low-contrast art.
+detector (luma, or optionally the largest colour-channel step) with **depth edges** and, optionally,
+**normal edges** from the game's own depth buffer and surface normals. Those catch silhouettes where
+two surfaces have little contrast. That matters for TP's flat, low-contrast art.
 
 ## Files
 
@@ -54,10 +54,12 @@ input; if SMAA runs first, AO multiplies over antialiased edges. Either looks fi
 1. Return early if disabled.
 2. `resolve_pass` snapshots the scene: colour (RGBA8/BGRA8 unorm), depth (`R32Float`, reversed-Z)
    and the authored normal (`RGB10A2Unorm`, view space, encoded `n*0.5+0.5`, alpha 1 = valid
-   normal, 0 = none). All three are requested every frame.
+   normal, 0 = none). Colour and depth are requested every frame, the normal only while Normal
+   Edges is on.
 3. `ensure_targets` (re)creates the two mod-owned textures on resize. Old ones are kept for a few
    frames before release, because work already queued may still reference them.
-4. Decide whether geometric edges are available (normal **and** depth present, option on).
+4. Decide which geometric detectors are available (depth snapshot present and Depth Edges on;
+   normal snapshot present and Normal Edges on).
 5. Fill one 64-byte uniform block shared by all three passes (`push_uniform`).
 6. `push_compute` (passes 1 and 2), then `push_draw` (pass 3).
 
@@ -83,13 +85,17 @@ Pass 3 reads the colour *snapshot* and writes the *live* target, so there is no 
 
 **Pass 1, edge detection.** Per pixel, against its left and top neighbours:
 
-- *Luma edges*: BT.709 luma, edge if the difference is ≥ `edgeThreshold`. Local-contrast adaptation
-  as in reference SMAA: an edge is dropped when a neighbouring edge is more than `localContrast`
-  times stronger, which removes doubled edges inside high-contrast texture.
-- *Geometric edges* (when available): an edge if `1 - dot(n0, n1)` ≥ `normalThreshold`, or the
-  relative depth step `|d0 - d1| / max(d0, d1)` ≥ `depthThreshold`. The normal test runs only where
-  both pixels have a valid normal. Sky (depth 0) next to geometry is always an edge.
-- The result is the union (max) of the two. This pass also clears BlendTex, so pass 2 only has to
+- *Colour / luma edges*: by default the BT.709 luma difference, edge if ≥ `edgeThreshold`. With
+  **Colour Edges** on (`flags` bit 3) the step is the largest per-channel difference instead, which
+  also sees edges between colours of equal brightness. Local-contrast adaptation as in reference
+  SMAA: an edge is dropped when a neighbouring edge is more than `localContrast` times stronger,
+  which removes doubled edges inside high-contrast texture.
+- *Depth edges* (`flags` bit 0): an edge if the relative depth step `|d0 - d1| / max(d0, d1)` ≥
+  `depthThreshold`. Sky (depth 0) next to geometry is always an edge.
+- *Normal edges* (`flags` bit 4): an edge if `1 - dot(n0, n1)` ≥ `normalThreshold`, where both
+  pixels have a valid normal. Off by default: in the harness it fired inside thin curved objects
+  and made them worse.
+- The result is the union (max) of the enabled detectors. This pass also clears BlendTex, so pass 2 only has to
   write edge pixels.
 
 **Pass 2, blend weights.** The expensive pass, optimised with CMAA2-style compaction: each 16×16
@@ -120,22 +126,22 @@ reference SMAA.
   `ensure_neighborhood_pipeline`, from the live `GfxDrawContext::layout`, and rebuilt when
   `layout.key` changes. The scene pass gains a normal attachment at runtime, and a pipeline built
   for the old shape would be silently rejected. See `CONTRIBUTING.md`.
-- When geometric edges are off, the normal and depth bindings receive the colour snapshot as a
-  stand-in; the shader does not read them in that case.
+- When normal or depth edges are off, those bindings receive the colour snapshot as a stand-in; the
+  shader does not read them in that case.
 - Everything the mod creates is released in `mod_shutdown`.
 
-## Geometric edges and normals
+## Depth and normal edges
 
 The normal is the artist's **authored** vertex normal, written by the renderer into a second
 colour attachment. It is smooth across curved surfaces, not flat per triangle, so facet boundaries
-on low-poly geometry do not register as edges. That is why `normalThreshold` can default to 5%
-(about 18°). It is in view space, which does not matter here: the test compares two normals in the
+on low-poly geometry do not register as edges, which is why `normalThreshold` defaults to 5% (about
+18°) when Normal Edges is on. It is in view space, which does not matter here: the test compares two normals in the
 same space.
 
-Geometric edges switch themselves off, leaving luma-only SMAA (the reference behaviour), when:
+Normal edges (and depth edges, for the last case) switch themselves off when:
 
 - **the normal snapshot has not started yet.** The first request turns the normal attachment on for
-  the *next* frame and returns nothing for this one. SMAA runs luma-only for those frames and picks
+  the *next* frame and returns nothing for this one. SMAA runs without normal edges for those frames and picks
   the normals up by itself. It waits `kNormalLatchGraceFrames` (8) before logging anything, so a
   normal start-up is silent;
 - **the renderer cannot provide normals**, as on the compatibility renderers (D3D11, OpenGL ES);
@@ -145,10 +151,9 @@ Geometric edges switch themselves off, leaving luma-only SMAA (the reference beh
   build (Dusklight `v2.0.0`) never enables MSAA, so this cannot happen today; the code path exists
   for builds that do.
 
-When one of these persists, SMAA logs one INFO line saying geometric edge detection is off and why.
-
-Unticking **Geometric Edges** stops the geometric test but not the normal and depth snapshots, which
-are still requested every frame.
+When one of these persists, SMAA logs one INFO line saying normal or depth edge detection is off
+and why. The normal snapshot is only requested while Normal Edges is on, so with it off (the
+default) SMAA adds no normal attachment of its own. Depth is still requested every frame.
 
 ## Options
 
@@ -159,13 +164,15 @@ read every frame into the uniform block, so changes apply live. Integer options 
 | :-- | :-- | :-- | :-- | :-- |
 | `effectEnabled` | Enabled | on | | Master switch for the stage |
 | `blendStrength` | Blend Strength | 100 | 0–150 (×0.01) | Scales every blend weight (each is at most 0.5 px at 100%, 0.75 px at 150%). Lower keeps edges crisper, higher smooths harder |
-| `edgeThreshold` | Luma Threshold | 20 | 5–20 (×0.01) | Minimum luma step that counts as an edge. Lower catches more edges and can blur texture detail. The default is the top of the range and double the SMAA reference (10), which treated ordinary texture detail in TP's flat art as edges; geometric edges cover the silhouettes a lower threshold was catching |
+| `edgeThreshold` | Luma Threshold | 20 | 5–20 (×0.01) | Minimum step that counts as an edge (luma, or largest colour channel with Colour Edges on). Lower catches more edges and can blur texture detail. The default is the top of the range and double the SMAA reference (10), which treated ordinary texture detail in TP's flat art as edges; depth edges cover the silhouettes a lower threshold was catching |
 | `localContrast` | Local Contrast | 200 | 100–400 (×0.01) | Drop an edge when a neighbouring edge is more than this many times stronger. Higher suppresses less. Reference SMAA uses 2.0 |
-| `useNormalEdges` | Geometric Edges | on | | Add the normal/depth detector to the luma one |
+| `colourEdges` | Colour Edges | on | | Use the largest colour-channel step instead of luma (`flags` bit 3). Catches equal-brightness colour edges; may soften texture |
+| `useDepthEdges` | Depth Edges | on | | Add the depth detector (`flags` bit 0) |
+| `useNormalEdges` | Normal Edges | off | | Add the normal detector (`flags` bit 4). Off by default: it fires inside thin curved objects |
 | `thinLineHandling` | Thin Line Handling | on | | Keep 1-2 pixel lines from fading (`flags` bit 1). Off restores the earlier behaviour |
 | `diagonalEdges` | Diagonal Edges | on | | Blend 45° staircases by a fixed 1/6 (`flags` bit 2) |
 | `normalThreshold` | Normal Threshold | 5 | 2–50 (×0.01) | Edge if `1 - dot(n0, n1)` is at least this. 2% ≈ 11.5°, 5% ≈ 18°, 10% ≈ 26° |
-| `depthThreshold` | Depth Threshold | 20 | 1–200 (×0.001) | Edge if the relative raw-depth step is at least this. Lower catches more distant silhouettes |
+| `depthThreshold` | Depth Threshold | 50 | 1–200 (×0.001) | Edge if the relative raw-depth step is at least this. Lower catches more distant silhouettes |
 | `maxSearchSteps` | Max Search Steps | 16 | 4–32 | Pixels searched in each direction along an edge. Higher handles longer near-horizontal/vertical edges and costs more per edge pixel |
 | `debugMode` | Debug View | 0 | 0–2 | See below |
 
@@ -224,7 +231,7 @@ Log lines (the game console, prefixed with the mod id):
 | `smaa ready` | Initialised |
 | `SMAA chain executed OK` | The compute passes ran once. It does not prove the final draw happened |
 | `scene colour snapshot unavailable; SMAA disabled` | `resolve_pass` returned no colour. Logged once; the stage keeps retrying every frame |
-| `geometric edge detection off: ...` | Luma-only from now on; the text names MSAA or "no scene normals" |
+| `normal edge detection off: MSAA ...` / `normal or depth edge detection off: ...` | That detector is off from now on |
 
 - The render worker cannot log. If the neighborhood pipeline fails to build, the draw is skipped
   silently. A WGSL error usually shows up as a device error from the host rather than a mod log
@@ -235,9 +242,8 @@ Log lines (the game console, prefixed with the mod id):
 ## Known issues
 
 - Edges at or near 45° are only blended by a fixed amount (see Scope above), not accurately.
-- Unticking **Geometric Edges** still requests the normal and depth snapshots every frame, so it
-  saves shader work but not the copies.
-- The `no scene normals` log line is also used when only the depth snapshot is missing.
+- Unticking **Depth Edges** still requests the depth snapshot every frame, so it saves shader work
+  but not the copy.
 - The `SMAA disabled` warning is logged once, but the stage keeps retrying and resumes on its own.
 - `DrawPayload::debug_view` is written but never read; the shader uses the uniform's copy.
 - At the screen border the edge search keeps counting the clamped border pixel, so a run that

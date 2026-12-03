@@ -1,7 +1,7 @@
 {
   "id": "dev.automata.smaa",
   "name": "SMAA",
-  "version": "1.0.0",
+  "version": "1.0.0-exp.1",
   "author": "automata.",
   "description": "A post-process anti-aliasing method that avoids overly blurring the image."
 }
