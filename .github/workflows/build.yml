@@ -24,7 +24,7 @@ on:
   pull_request:
 
 env:
-  SYMGEN_VERSION: v1.2.4
+  SYMGEN_VERSION: v1.3.6
 
 jobs:
   build:

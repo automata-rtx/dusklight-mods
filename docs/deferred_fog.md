@@ -8,7 +8,7 @@ ambient occlusion darken the surfaces *under* the fog instead of darkening the f
 | Mod id | `dev.automata.deferred_fog` (`mods/deferred_fog/`) |
 | Version | `2.5.0`, the measured-fog replay (see `mods/deferred_fog/mod.json`) |
 | Kind | **Game-linked**: includes game headers, calls game functions and hooks eleven of them. It must be built against the game build it runs on |
-| Game build | Dusklight `v2.0.0` |
+| Game build | Dusklight `v2.0.3` |
 
 **Why it exists.** The game fogs each opaque draw while drawing it. A mod that composites over the
 finished opaque image, as VBAO does at `GFX_STAGE_SCENE_AFTER_OPAQUE`, therefore multiplies over
@@ -133,7 +133,7 @@ With Log Diagnostics on (`kShowDiagnostics` builds only, `diagnostic_logging`):
 ### Where it acts in the frame
 
 The world camera's part of the frame is `mDoGph_Painter` in `dusklight/src/m_Do/m_Do_graphic.cpp`.
-Line numbers are at the `v2.0.0` pin. The Japanese labels are the game's own CPU-timer names for
+Line numbers are at the `v2.0.3` pin (the files they cite are unchanged since `v2.0.0`). The Japanese labels are the game's own CPU-timer names for
 each step.
 
 | Line | Game | This mod |

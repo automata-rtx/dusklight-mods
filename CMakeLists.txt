@@ -19,21 +19,22 @@ project(dusklight_mods CXX)
 # Dusklight source (game headers, mod SDK, and the aurora renderer for reference) into ./dusklight;
 # each mod is packaged as a .dusk into ${CMAKE_BINARY_DIR}/mods. Only the mod sources compile here.
 #
-# The pin. DUSKLIGHT_VERSION is upstream TwilitRealm/dusklight's v2.0.0 release tag (GameService 2.0,
-# GfxService 1.3). A tag rather than a SHA, because it names a build users can install, and the game
+# The pin. DUSKLIGHT_VERSION is upstream TwilitRealm/dusklight's v2.0.3 release tag (GameService 2.0,
+# GfxService 1.4). A tag rather than a SHA, because it names a build users can install, and the game
 # build must match the pin: game-linked mods resolve their hook targets by symbol name at load.
 #
 # To move to a newer base game, bump DUSKLIGHT_VERSION and follow CONTRIBUTING.md "Moving to a newer
 # game build": read the new SDK headers, re-check every hook target, fix drifted source citations
 # (tools/check_source_citations.py), and test in-game. A clean build proves none of that.
 #
-# Authored normals come from GfxService 1.3 (GfxResolveDesc::normal -> GfxResolvedTargets::normal),
+# Authored normals come from GfxService 1.3 (GfxResolveDesc::normal -> GfxResolvedTargets::normal;
+# 1.4 appended the colour, depth and normal textures themselves to GfxResolvedTargets),
 # reached through common/gfx_normal_compat.h. The snapshot latches (the first request returns null
 # and enables it for the next frame), and the scene pass gains a normal attachment when it does, so
 # scene-pass pipelines are built lazily and rebuilt on GfxDrawContext::layout.key
 # (common/gfx_scene_pass.h). See docs/normal_buffer_portability.md.
 if (NOT DUSKLIGHT_VERSION)
-    set(DUSKLIGHT_VERSION "v2.0.0")
+    set(DUSKLIGHT_VERSION "v2.0.3")
 endif ()
 
 if (NOT DEFINED DUSKLIGHT_REPOSITORY)

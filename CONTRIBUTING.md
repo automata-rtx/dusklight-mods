@@ -144,7 +144,7 @@ function signature at compile time, but the symbol is looked up by name at load.
 ## Test in-game
 
 1. Install the game build that matches the pin: upstream Dusklight at the tag in
-   `DUSKLIGHT_VERSION` (top-level `CMakeLists.txt`, currently `v2.0.0`). A mismatched game and mod
+   `DUSKLIGHT_VERSION` (top-level `CMakeLists.txt`, currently `v2.0.3`). A mismatched game and mod
    build can fail to load outright.
 2. Copy the `.dusk` into the user mods folder:
    - Windows: `%APPDATA%\TwilitRealm\Dusklight\mods`
@@ -363,9 +363,9 @@ Compatibility between a mod build and a game build:
   service in the SDK they were built with, so they need a game at least that new. Some service calls
   also check struct sizes, so build against the SDK that matches the oldest game you support.
 
-The pin is `v2.0.0`. Upstream has since tagged newer 2.0.x releases. 2.0.3 raises GfxService to 1.4
-(texture handles appended to `GfxResolvedTargets`) and adds an interpolation service, so moving the
-pin needs the steps above rather than just a version bump.
+The pin is `v2.0.3`. It was moved from `v2.0.0` by the steps above. The sdk diff was `gfx.h` 1.4
+(texture handles appended to `GfxResolvedTargets`), a new interpolation service, and `actor.h`; the
+mods now ask the host for GfxService 1.4, so they need Dusklight 2.0.3 or newer.
 
 ## Documentation map
 

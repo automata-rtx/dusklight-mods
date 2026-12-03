@@ -77,8 +77,9 @@ the retired fork repository `automata-rtx/dusklight-ao`; it is not in upstream.
 
 ## 0. State of play (read first)
 
-**Platform: UPSTREAM.** `DUSKLIGHT_VERSION = v2.0.0` (`e9b12054`, 2026-09-18) in
-`TwilitRealm/dusklight` — **GameService 2.0 / GfxService 1.3**, over upstream aurora `7d4484a`, which carries the normal
+**Platform: UPSTREAM.** `DUSKLIGHT_VERSION = v2.0.3` (`40457c6a`) in
+`TwilitRealm/dusklight` — **GameService 2.0 / GfxService 1.4** (1.3 introduced the normal snapshot; 1.4 only appends the
+texture handles), over upstream aurora `3227d76`, which carries the normal
 attachment itself. No `DUSKLIGHT_SDK_STUB_URL` override: upstream's stub release is
 version-independent and the SDK defaults to it. Game build and `.dusk` files are still always a
 matched pair, in both directions (see §6). **There is nothing to switch on** — the buffer appears
@@ -127,6 +128,7 @@ none of it depends on how the snapshot is requested.
 | `(earlier)` | Re-pinned to the fork's **GfxService 1.3**. Our scene-layout fork deleted in favour of upstream's; `normal_format` accessor removed; `has_normal_attachment` is the new "does this build have authored normals" (§5, §7). |
 | *(this change)* | **Re-platformed onto UPSTREAM Dusklight 2.0** (`c83ce89`), which ships its own GfxService 1.3 normal snapshot — a *different shape* from the fork's, and binary-incompatible with it (§0, §7). The fork is retired and both fork knobs are gone from `CMakeLists.txt`. VBAO and SMAA ported to the resolve pair, given lazy `layout.key`-keyed pipelines for the latch, and taught to name MSAA if it is ever the blocker. Build scoped to those two mods; the other five await porting or hook re-verification. |
 | *(this change)* | Pin moved from the bare SHA `c83ce89` to the **`v2.0.0` release tag** (`e9b12054`) — five commits, **no `sdk/` diff at all**, so no ABI or header movement and no mod source change. Aurora moved `34dadd3c` → `7d4484a`, two RmlUi commits, nothing near the normal attachment. Deferred Fog's ten hook targets and the ten allowlisted source citations were each re-checked in the new tree and were unchanged. |
+| *(this change)* | Pin moved from `v2.0.0` to **`v2.0.3`** (`40457c6a`). The sdk diff is `gfx.h` 1.3 → 1.4 (colour, depth and normal `WGPUTexture` handles appended to `GfxResolvedTargets`; the normal path is unchanged and resolve still accepts 1.3-sized structs), a new interpolation service, and `actor.h` using `MOD_DECLARE_SERVICE`. Deferred Fog's eleven hook targets were re-checked (none of their files changed) and the nine hand-verified `d_kankyo.cpp` citations were re-read in the new tree. Every mod now asks for GfxService 1.4. |
 
 ### Confirmed in-game by the user
 
@@ -476,7 +478,7 @@ changes.**
 
 ## 6. Platform pin and rollback
 
-`CMakeLists.txt` pins `DUSKLIGHT_VERSION = v2.0.0` at **upstream `TwilitRealm/dusklight`**. There
+`CMakeLists.txt` pins `DUSKLIGHT_VERSION = v2.0.3` at **upstream `TwilitRealm/dusklight`**. There
 is no `DUSKLIGHT_SDK_STUB_URL` and no `DUSKLIGHT_AURORA_VERSION`; both were fork knobs and both are
 gone. `cmake/FetchDusklight.cmake` is the stock template's, byte for byte.
 
