@@ -25,24 +25,8 @@
 // the game runs "separate presentation", and a stopped scale gives it zero simulation ticks while
 // presentation still happens every frame (src/dusk/game_clock.cpp).
 
-#include "global.h"
-
-#include "mods/service.hpp"
-#include "mods/svc/config.h"
-#include "mods/svc/gfx.h"
-#include "mods/svc/host.h"
-#include "mods/svc/log.h"
-#include "mods/svc/ui.h"
-
-#include "gfx_normal_compat.h"
-#include "capture_logic.hpp"
-#include "png_writer.hpp"
-
-#include <aurora/aurora.h>
-#include <dolphin/vi.h>
-
-#include <webgpu/webgpu.h>
-
+// Standard headers first, before global.h: the game's headers redefine nullptr, which breaks MSVC's
+// <stop_token> (pulled in by <thread>) if it is included afterwards.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -64,6 +48,33 @@
 #include <thread>
 #include <type_traits>
 #include <vector>
+
+#include "global.h"
+
+#include "mods/service.hpp"
+#include "mods/svc/config.h"
+#include "mods/svc/gfx.h"
+#include "mods/svc/host.h"
+#include "mods/svc/log.h"
+#include "mods/svc/ui.h"
+
+#include "gfx_normal_compat.h"
+#include "capture_logic.hpp"
+#include "png_writer.hpp"
+
+#include <aurora/aurora.h>
+#include <dolphin/vi.h>
+
+#include <webgpu/webgpu.h>
+
+// If anything above pulled in <windows.h> without NOMINMAX, its min/max macros would break std::min
+// and std::max calls.
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
 
 DEFINE_MOD();
 IMPORT_SERVICE(LogService, svc_log);
