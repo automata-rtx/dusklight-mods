@@ -1,8 +1,9 @@
 name: Build
 
-# SMAA-testing BRANCH ONLY: builds just the SMAA mod and leaves a single artifact, `mods-combined`
-# (the per-platform artifacts are deleted once combined). Do not merge this change to main; main
-# builds every mod and keeps the per-platform artifacts.
+# SMAA-testing / SMAA-captures BRANCHES ONLY: builds just the SMAA mod (plus the development-only
+# capture tool on SMAA-captures) and leaves a single artifact, `mods-combined` (the per-platform
+# artifacts are deleted once combined). Do not merge this change to main; main builds every mod and
+# keeps the per-platform artifacts.
 
 # Multiplatform mod CI — the official Dusklight mod template's build + combine pipeline
 # (https://github.com/TwilitRealm/mod-template), adapted only for this monorepo (the combine loops
@@ -86,7 +87,7 @@ jobs:
       - name: Configure CMake
         shell: bash
         run: |
-          args=(-DCMAKE_BUILD_TYPE=RelWithDebInfo ${{matrix.cmake_args}})
+          args=(-DCMAKE_BUILD_TYPE=RelWithDebInfo -DDUSK_BUILD_CAPTURE_TOOL=ON ${{matrix.cmake_args}})
           if [ -n "${{matrix.msvc_arch}}" ]; then
             args+=(-G Ninja)
           fi
@@ -97,7 +98,7 @@ jobs:
           cmake -B build "${args[@]}"
 
       - name: Build
-        run: cmake --build build --parallel --target smaa_package
+        run: cmake --build build --parallel --target smaa_package capture_tool_package
 
       - name: Upload platform bundles
         uses: actions/upload-artifact@v7

@@ -1,0 +1,7 @@
+{
+  "id": "dev.automata.capture_tool",
+  "name": "Capture Tool (dev)",
+  "version": "0.1.0-dev.1",
+  "author": "automata.",
+  "description": "Development tool, not for release: freezes the game and saves the scene colour, depth, normals and a supersampled ground truth for antialiasing tests."
+}

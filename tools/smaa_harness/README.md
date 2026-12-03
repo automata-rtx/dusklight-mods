@@ -102,3 +102,11 @@ The thin-line and diagonal changes are in the mod (options `thinLineHandling`, `
 parameter sweep (thresholds, local contrast, blend strength, search steps) on the new shaders; why geometric
 edges score worse than luma alone; an in-game screenshot comparison with real textures, which these scenes cannot
 measure.
+
+## Real captures (next)
+
+`mods/capture_tool` (see `docs/capture_tool.md`) exports real game frames: aliased colour, depth and
+normals at the game's own resolution, and a ground truth made by averaging a much larger render of the
+same frozen frame. A loader that scores SMAA on them is not written yet; it waits for the first captures
+so it can follow the real file contents. Score SMAA's *change* relative to the aliased image and near
+edges: the truth carries finer texture detail than the base capture, which no antialiasing recovers.

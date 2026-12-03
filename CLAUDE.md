@@ -13,6 +13,11 @@ whichever is wrong in the same change.
 | `mods/deferred_fog/` — the game's fog re-applied after the opaque world | game-linked | `docs/deferred_fog.md` |
 | `mods/smaa/` — SMAA 1x post-process antialiasing | service-only | `docs/smaa.md` |
 
+One development-only tool, **not a mod we ship**: `mods/capture_tool/` (built only with
+`-DDUSK_BUILD_CAPTURE_TOOL=ON`, game-linked) freezes the game and exports colour, depth, normals and a
+supersampled ground truth for SMAA tests. Doc: `docs/capture_tool.md`. Never add it to the release
+`add_subdirectory` list.
+
 Four more mods (SSILVB, Realtime Sun Shadows, Celestial Orbit, Effect Remover) are **not built or
 released**. Their docs are in `docs/unreleased/`, marked as possibly outdated; start at
 `docs/unreleased/README.md`. Do not edit them unless asked to port one back.

@@ -52,6 +52,12 @@ add_subdirectory(mods/vbao)
 add_subdirectory(mods/smaa)
 add_subdirectory(mods/deferred_fog)
 
+# Development-only mods. Off by default so a normal build, and a merge to main, never ships them.
+option(DUSK_BUILD_CAPTURE_TOOL "Build the development-only capture tool (not for release)" OFF)
+if (DUSK_BUILD_CAPTURE_TOOL)
+    add_subdirectory(mods/capture_tool)
+endif ()
+
 # deferred_fog is game-linked: after any pin bump, re-check its ten DEFINE_HOOK targets by name in
 # the new tree and test it in-game; a clean compile does not prove the hooks resolve.
 
