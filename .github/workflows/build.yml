@@ -1,5 +1,9 @@
 name: Build
 
+# SMAA-testing BRANCH ONLY: builds just the SMAA mod and leaves a single artifact, `mods-combined`
+# (the per-platform artifacts are deleted once combined). Do not merge this change to main; main
+# builds every mod and keeps the per-platform artifacts.
+
 # Multiplatform mod CI — the official Dusklight mod template's build + combine pipeline
 # (https://github.com/TwilitRealm/mod-template), adapted only for this monorepo (the combine loops
 # over all mods) and our slashed dev-branch name. Each platform builds every mod against the pinned
@@ -93,7 +97,7 @@ jobs:
           cmake -B build "${args[@]}"
 
       - name: Build
-        run: cmake --build build --parallel
+        run: cmake --build build --parallel --target smaa_package
 
       - name: Upload platform bundles
         uses: actions/upload-artifact@v7
@@ -106,6 +110,9 @@ jobs:
     name: Combine cross-platform bundles
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      actions: write # to delete the per-platform artifacts after combining
+      contents: write
     steps:
       - uses: actions/checkout@v7
 
@@ -141,6 +148,15 @@ jobs:
           name: mods-combined
           path: combined/*.dusk
           if-no-files-found: error
+
+      - name: Delete per-platform artifacts (leave only mods-combined)
+        env:
+          GH_TOKEN: ${{github.token}}
+        run: |
+          for id in $(gh api "repos/${{github.repository}}/actions/runs/${{github.run_id}}/artifacts?per_page=100" \
+                        --jq '.artifacts[] | select(.name | startswith("mods-") and . != "mods-combined") | .id'); do
+            gh api -X DELETE "repos/${{github.repository}}/actions/artifacts/$id"
+          done
 
       - name: Attach to release (on tag)
         if: startsWith(github.ref, 'refs/tags/')
